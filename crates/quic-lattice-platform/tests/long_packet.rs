@@ -1,0 +1,83 @@
+#![cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+
+use quic_lattice_platform::packet::{OpenLongPacketError, RustlsPacketOpener, open_v1_long};
+use quic_lattice_wire::{FrameRef, V1PacketKind};
+use tls_lattice::rustls::{
+    crypto,
+    quic::{Side, v1_initial_keys},
+};
+
+fn hex(bytes: &str) -> Vec<u8> {
+    let digits: Vec<_> = bytes.bytes().filter(u8::is_ascii_hexdigit).collect();
+    let (pairs, rest) = digits.as_chunks::<2>();
+    assert!(rest.is_empty());
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn keys() -> tls_lattice::rustls::quic::Keys {
+    #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
+    let provider = crypto::ring::default_provider();
+    #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+    let provider = crypto::aws_lc_rs::default_provider();
+    v1_initial_keys(&provider, &hex("8394c8f03e515708"), Side::Client).unwrap()
+}
+
+fn server_initial() -> Vec<u8> {
+    // RFC 9001 Appendix A.3.
+    hex(
+        "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a
+        5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3
+        dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84
+        022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc4
+        2158407dd074ee",
+    )
+}
+
+#[test]
+fn opens_the_rfc_server_initial_and_leaves_the_following_packet_untouched() {
+    let keys = keys();
+    let mut datagram = server_initial();
+    let next = server_initial();
+    datagram.extend_from_slice(&next);
+    let (packet, remaining) =
+        open_v1_long(&mut datagram, None, &RustlsPacketOpener(&keys.remote)).unwrap();
+    assert_eq!(packet.kind(), V1PacketKind::Initial);
+    assert_eq!(packet.number().get(), 1);
+    assert_eq!(
+        packet.header(),
+        &hex("c1000000010008f067a5502a4262b50040750001")
+    );
+    assert_eq!(remaining, next);
+    let (FrameRef::Ack(_), tail) = FrameRef::parse(packet.payload()).unwrap() else {
+        panic!("expected ACK")
+    };
+    let (FrameRef::Crypto { offset, data }, remaining) = FrameRef::parse(tail).unwrap() else {
+        panic!("expected CRYPTO")
+    };
+    assert_eq!(offset.get(), 0);
+    assert_eq!(data.len(), 90);
+    assert_eq!(&data[..4], &[0x02, 0x00, 0x00, 0x56]);
+    assert!(remaining.is_empty());
+}
+
+#[test]
+fn refuses_the_wrong_direction_and_does_not_read_a_sample_from_the_next_packet() {
+    let keys = keys();
+    let mut original = server_initial();
+    assert!(matches!(
+        open_v1_long(&mut original, None, &RustlsPacketOpener(&keys.local)),
+        Err(OpenLongPacketError::Protection(_))
+    ));
+    let mut short = server_initial();
+    short[17] = 4;
+    let before = short.clone();
+    assert!(matches!(
+        open_v1_long(&mut short, None, &RustlsPacketOpener(&keys.remote)),
+        Err(OpenLongPacketError::ShortSample)
+    ));
+    assert_eq!(short, before);
+}

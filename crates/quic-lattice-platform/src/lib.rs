@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod packet;
+
 use std::{future::Future, io, net::SocketAddr, time::Instant};
 
 use async_lattice::io::{AsyncRead, AsyncWrite};

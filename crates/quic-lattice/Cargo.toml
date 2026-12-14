@@ -12,6 +12,9 @@ linux = ["quic-lattice-platform/linux"]
 windows = ["quic-lattice-platform/windows"]
 macos = ["quic-lattice-platform/macos"]
 
+tls-rustls-ring = ["quic-lattice-platform/tls-rustls-ring"]
+tls-rustls-aws-lc = ["quic-lattice-platform/tls-rustls-aws-lc"]
+
 [dependencies]
 quic-lattice-model.workspace = true
 quic-lattice-platform.workspace = true

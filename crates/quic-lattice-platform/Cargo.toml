@@ -12,6 +12,11 @@ linux = ["async-lattice/linux"]
 windows = ["async-lattice/windows"]
 macos = ["async-lattice/macos"]
 
+tls-rustls-ring = ["dep:tls-lattice", "tls-lattice/rustls-ring"]
+tls-rustls-aws-lc = ["dep:tls-lattice", "tls-lattice/rustls-aws-lc"]
+
 [dependencies]
 async-lattice.workspace = true
 quic-lattice-model.workspace = true
+quic-lattice-wire.workspace = true
+tls-lattice = { workspace = true, optional = true }
