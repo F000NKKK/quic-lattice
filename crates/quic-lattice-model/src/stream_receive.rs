@@ -98,7 +98,17 @@ impl<'a> StreamReceive<'a> {
         data: &[u8],
         fin: bool,
     ) -> Result<usize, StreamReceiveError> {
-        let end = u64::try_from(data.len())
+        let end = self.validated_end(offset, data.len(), fin)?;
+        self.insert_validated(offset, data, fin, end)
+    }
+
+    pub(crate) fn validated_end(
+        &self,
+        offset: VarInt,
+        length: usize,
+        fin: bool,
+    ) -> Result<VarInt, StreamReceiveError> {
+        let end = u64::try_from(length)
             .ok()
             .and_then(|length| offset.get().checked_add(length))
             .and_then(VarInt::new)
@@ -113,6 +123,16 @@ impl<'a> StreamReceive<'a> {
         if end > self.limit {
             return Err(StreamReceiveError::FlowControl);
         }
+        Ok(end)
+    }
+
+    pub(crate) fn insert_validated(
+        &mut self,
+        offset: VarInt,
+        data: &[u8],
+        fin: bool,
+        end: VarInt,
+    ) -> Result<usize, StreamReceiveError> {
         let added = self
             .window
             .insert(offset, data)

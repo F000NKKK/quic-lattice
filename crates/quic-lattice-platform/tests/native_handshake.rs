@@ -184,22 +184,38 @@ async fn send_short(
     rx: &impl UdpSocket,
     message: &[u8; 4],
 ) {
-    use quic_lattice_model::StreamReceive;
+    use quic_lattice_model::{ConnectionReceive, StreamId};
     use quic_lattice_platform::packet::{
         OpenShortPacketError, ShortHeader, open_v1_short, seal_v1_short_in_place,
     };
     use quic_lattice_wire::FrameRef;
 
-    let mut storage = [0; 8];
-    let mut occupancy = [0; 1];
-    let mut stream =
-        StreamReceive::new(&mut storage, &mut occupancy, VarInt::new(4).unwrap()).unwrap();
-    // Send FIN with the second half first. The peer must not report EOF or
-    // deliver any data until offset zero arrives on the live UDP path.
+    let (mut storage, mut other_storage) = ([0; 8], [0; 8]);
+    let (mut occupancy, mut other_occupancy) = ([0; 1], [0; 1]);
+    let sid = StreamId::new(0).unwrap();
+    let other = StreamId::new(4).unwrap();
+    let mut connection = ConnectionReceive::new(VarInt::new(8).unwrap(), 2);
+    connection
+        .register(sid, &mut storage, &mut occupancy, VarInt::new(4).unwrap())
+        .unwrap();
+    connection
+        .register(
+            other,
+            &mut other_storage,
+            &mut other_occupancy,
+            VarInt::new(4).unwrap(),
+        )
+        .unwrap();
+    // Charge stream zero's whole final offset even though only its tail arrived.
+    // The second stream must still make progress while zero is missing its start.
     let end = [0x0f, 0, 2, 2, message[2], message[3]];
+    let separate = [0x0b, 4, 4, message[0], message[1], message[2], message[3]];
     let start = [0x0a, 0, 2, message[0], message[1]];
     let mut largest = None;
-    for (i, wire_frame) in [&end[..], &start[..]].into_iter().enumerate() {
+    for (i, wire_frame) in [&end[..], &separate[..], &start[..]]
+        .into_iter()
+        .enumerate()
+    {
         let header = ShortHeader::new(to.source, PacketNumberWidth::Two, false, false).unwrap();
         let data_start = header.payload_offset();
         let mut packet = [0; 128];
@@ -256,19 +272,30 @@ async fn send_short(
         else {
             panic!("expected application stream");
         };
-        assert_eq!(id.get(), 0);
-        assert_eq!(fin, i == 0);
+        assert_eq!(id, if i == 1 { other } else { sid });
+        assert_eq!(fin, i < 2);
         assert!(tail.is_empty());
-        assert_eq!(stream.receive(offset, data, fin), Ok(2));
-        if i == 0 {
+        assert_eq!(
+            connection.receive(id, offset, data, fin),
+            Ok(if i == 1 { 4 } else { 2 })
+        );
+        assert_eq!(connection.used().get(), if i == 0 { 4 } else { 8 });
+        if i < 2 {
+            let stream = connection.stream(sid).unwrap();
             assert!(stream.front().is_empty());
             assert!(!stream.is_finished());
         }
+        if i == 1 {
+            assert_eq!(connection.stream(other).unwrap().front(), message);
+            assert!(connection.consume(other, message.len()));
+            assert!(connection.stream(other).unwrap().is_finished());
+            assert_eq!(connection.used().get(), 8);
+        }
         largest = Some(opened.number());
     }
-    assert_eq!(stream.front(), message);
-    assert!(stream.consume(message.len()));
-    assert!(stream.is_finished());
+    assert_eq!(connection.stream(sid).unwrap().front(), message);
+    assert!(connection.consume(sid, message.len()));
+    assert!(connection.stream(sid).unwrap().is_finished());
 }
 
 #[test]

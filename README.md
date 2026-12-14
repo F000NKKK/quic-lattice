@@ -47,4 +47,6 @@ buffer; stream scheduling, key updates and stateless resets are not implemented.
 The model also provides per-stream receive credit and final-size validation.
 An early FIN does not signal EOF through missing bytes. Callers can borrow
 and consume ready data from the reassembly buffer without another copy.
-Connection credit and stream lifecycle remain separate from this model.
+A bounded connection registry additionally accounts for MAX_DATA across
+registered streams. Stream initiation, reset and retirement remain separate
+from these receive models.

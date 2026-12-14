@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod connection_receive;
+pub use connection_receive::{ConnectionReceive, ConnectionReceiveError};
 mod ack_history;
 pub use ack_history::{AckAdmission, AckHistory, AckRange};
 mod stream_receive;
