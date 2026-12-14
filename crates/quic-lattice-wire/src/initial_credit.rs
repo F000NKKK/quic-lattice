@@ -36,18 +36,12 @@ impl std::error::Error for InitialCreditError {}
 /// caller is responsible for authenticating the handshake and validating the
 /// rest of the extension, including duplicate non-flow parameters and rules
 /// depending on endpoint role or connection IDs.
-pub fn decode_initial_credit(mut bytes: &[u8]) -> Result<InitialCredit, InitialCreditError> {
+pub fn decode_initial_credit(bytes: &[u8]) -> Result<InitialCredit, InitialCreditError> {
     let mut credit = InitialCredit::default();
     let mut seen = 0u8;
-    while !bytes.is_empty() {
-        let (id, _, rest) = VarInt::decode(bytes).map_err(|_| InitialCreditError::Truncated)?;
-        let (size, _, rest) = VarInt::decode(rest).map_err(|_| InitialCreditError::Truncated)?;
-        let size = usize::try_from(size.get()).map_err(|_| InitialCreditError::Truncated)?;
-        let (value, rest) = rest
-            .split_at_checked(size)
-            .ok_or(InitialCreditError::Truncated)?;
-        bytes = rest;
-
+    for parameter in crate::TransportParameters::new(bytes) {
+        let crate::TransportParameter { id, value } =
+            parameter.map_err(|_| InitialCreditError::Truncated)?;
         let slot = match id.get() {
             4 => &mut credit.max_data,
             5 => &mut credit.bidi_local,

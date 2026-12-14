@@ -34,6 +34,8 @@ have separate boundaries.
 Only a future connection driver will own handshake progression, stream
 lifecycle, loss recovery, pacing, path state and socket scheduling.
 
-The wire codec projects the six initial flow-control values from a borrowed TLS
+A shared wire iterator borrows each parameter value, preserves wire order and
+stops at a malformed boundary. The credit decoder uses it to project six initial
+flow-control values from a borrowed TLS
 transport-parameter block. The caller must authenticate TLS and validate the other
 transport parameters before applying peer limits.

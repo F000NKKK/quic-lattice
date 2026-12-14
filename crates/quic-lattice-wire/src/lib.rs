@@ -15,6 +15,8 @@ mod stream_encode;
 pub use stream_encode::{StreamEncodeError, StreamFrameEncoder};
 mod flow_credit;
 pub use flow_credit::{CreditEncodeError, FlowCredit};
+mod transport_parameters;
+pub use transport_parameters::{TransportParameter, TransportParameterError, TransportParameters};
 mod initial_credit;
 pub use initial_credit::{InitialCreditError, decode_initial_credit};
 mod frame_ack;
