@@ -9,7 +9,7 @@ This does not implement complete QUIC packets, encryption/handshake, recovery,
 congestion control, or an engine. No crate opens sockets or chooses an
 executor. A real provider is required for interoperation.
 
-- `quic-lattice-model`: checked identifiers, packet-number reconstruction, bounded ACK history and borrowed variable-length integer codec, no dependencies.
+- `quic-lattice-model`: checked identifiers, packet-number reconstruction, bounded ACK history, receive reassembly and borrowed variable-length integer codec, no dependencies.
 - `quic-lattice-platform`: endpoint, connection and stream contracts.
 - `quic-lattice-wire`: borrowed RFC 8999 long and short header prefixes and version-list views; borrowed v1 Initial, 0-RTT and Handshake boundaries; borrowed PADDING, PING, ACK, CRYPTO, STREAM and HANDSHAKE_DONE frames; bounded ACK, ACK_ECN and CRYPTO encoding.
 - `quic-lattice`: one facade for all layers.

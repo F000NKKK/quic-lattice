@@ -4,6 +4,8 @@
 
 mod ack_history;
 pub use ack_history::{AckAdmission, AckHistory, AckRange};
+mod receive_window;
+pub use receive_window::{ReceiveWindow, ReceiveWindowError};
 mod packet_number;
 pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth};
 mod varint;

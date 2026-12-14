@@ -97,6 +97,45 @@ mod tests {
     }
 
     #[test]
+    fn reassembles_frames_per_encryption_level_with_identical_offsets() {
+        use quic_lattice_model::ReceiveWindow;
+        let mut initial_bytes = [0; 16];
+        let mut initial_marks = [0; 2];
+        let mut handshake_bytes = [0; 16];
+        let mut handshake_marks = [0; 2];
+        let mut initial = ReceiveWindow::new(&mut initial_bytes, &mut initial_marks).unwrap();
+        let mut handshake = ReceiveWindow::new(&mut handshake_bytes, &mut handshake_marks).unwrap();
+        let mut out = [0xcc; 16];
+        for (is_initial, offset, data, expected) in [
+            (true, 6, &b"hello"[..], &b""[..]),
+            (false, 0, &b"cert"[..], &b"cert"[..]),
+            (true, 6, &b"hello"[..], &b""[..]),
+            (true, 0, &b"server"[..], &b"serverhello"[..]),
+        ] {
+            let window = if is_initial {
+                &mut initial
+            } else {
+                &mut handshake
+            };
+            let offset = VarInt::new(offset).unwrap();
+            let mut encoded = [0; 32];
+            let rest = encode_crypto(offset, data, &mut encoded).unwrap().len();
+            let n = encoded.len() - rest;
+            let (FrameRef::Crypto { offset, data }, remaining) =
+                FrameRef::parse(&encoded[..n]).unwrap()
+            else {
+                panic!("expected CRYPTO")
+            };
+            assert!(remaining.is_empty());
+            window.insert(offset, data).unwrap();
+            let n = window.read(&mut out);
+            assert_eq!(&out[..n], expected);
+        }
+        assert_eq!(initial.next_offset().get(), 11);
+        assert_eq!(handshake.next_offset().get(), 4);
+    }
+
+    #[test]
     fn length_fields_cross_every_practical_width_boundary() {
         for size in [0, 1, 63, 64, 16_383, 16_384] {
             let data = vec![0x1e; size];
