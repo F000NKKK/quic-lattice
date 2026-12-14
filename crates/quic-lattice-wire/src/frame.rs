@@ -1,5 +1,5 @@
 use core::fmt;
-use quic_lattice_model::VarInt;
+use quic_lattice_model::{StreamId, VarInt};
 
 /// Selected frame variants of QUIC v1 (RFC 9000 §19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,17 @@ pub enum FrameRef<'a> {
         /// Borrowed handshake bytes.
         data: &'a [u8],
     },
+    /// Bytes from an application stream (RFC 9000 §19.8).
+    Stream {
+        /// Checked connection-scoped stream ID.
+        id: StreamId,
+        /// Byte offset in this direction of the stream, zero if absent.
+        offset: VarInt,
+        /// Borrowed application data.
+        data: &'a [u8],
+        /// Whether these bytes end the stream direction.
+        fin: bool,
+    },
     /// The server's handshake confirmation marker.
     HandshakeDone,
 }
@@ -27,6 +38,8 @@ impl<'a> FrameRef<'a> {
     /// the remaining bytes. This does not authenticate data or enforce which
     /// frames may appear in a packet type or be sent by a specific endpoint.
     /// Unknown frame types cannot safely be skipped by this decoder.
+    /// Input must stop at the current packet payload boundary: a STREAM frame
+    /// without a length consumes the rest of that packet.
     pub fn parse(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), FrameError> {
         let (kind, width, rest) = VarInt::decode(bytes).map_err(|_| FrameError::Truncated)?;
         if kind.minimum_width() != width {
@@ -39,6 +52,7 @@ impl<'a> FrameRef<'a> {
             }
             1 => (Self::Ping, rest),
             6 => return Self::crypto(rest),
+            flags @ 0x08..=0x0f => return Self::stream(flags, rest),
             0x1e => (Self::HandshakeDone, rest),
             _ => return Err(FrameError::UnsupportedType(kind)),
         };
@@ -46,15 +60,55 @@ impl<'a> FrameRef<'a> {
     }
 
     fn crypto(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), FrameError> {
-        let (offset, _, rest) = VarInt::decode(bytes).map_err(|_| FrameError::Truncated)?;
-        let (length, _, rest) = VarInt::decode(rest).map_err(|_| FrameError::Truncated)?;
-        if length.get() > VarInt::MAX - offset.get() {
-            return Err(FrameError::CryptoRange);
-        }
-        let length = usize::try_from(length.get()).map_err(|_| FrameError::Truncated)?;
-        let (data, remaining) = rest.split_at_checked(length).ok_or(FrameError::Truncated)?;
+        let (offset, rest) = field(bytes)?;
+        let (length, rest) = field(rest)?;
+        let (data, remaining) = payload(offset, length, rest, FrameError::CryptoRange)?;
         Ok((Self::Crypto { offset, data }, remaining))
     }
+
+    fn stream(flags: u64, bytes: &'a [u8]) -> Result<(Self, &'a [u8]), FrameError> {
+        let (id, rest) = field(bytes)?;
+        let (offset, rest) = if flags & 0x04 != 0 {
+            field(rest)?
+        } else {
+            (VarInt::ZERO, rest)
+        };
+        let (length, rest) = if flags & 0x02 != 0 {
+            field(rest)?
+        } else {
+            let length = u64::try_from(rest.len()).map_err(|_| FrameError::StreamRange)?;
+            (VarInt::new(length).ok_or(FrameError::StreamRange)?, rest)
+        };
+        let (data, remaining) = payload(offset, length, rest, FrameError::StreamRange)?;
+        Ok((
+            Self::Stream {
+                id: StreamId::from_varint(id),
+                offset,
+                data,
+                fin: flags & 1 != 0,
+            },
+            remaining,
+        ))
+    }
+}
+
+fn field(bytes: &[u8]) -> Result<(VarInt, &[u8]), FrameError> {
+    VarInt::decode(bytes)
+        .map(|(value, _, rest)| (value, rest))
+        .map_err(|_| FrameError::Truncated)
+}
+
+fn payload(
+    offset: VarInt,
+    length: VarInt,
+    bytes: &[u8],
+    range_error: FrameError,
+) -> Result<(&[u8], &[u8]), FrameError> {
+    if length.get() > VarInt::MAX - offset.get() {
+        return Err(range_error);
+    }
+    let count = usize::try_from(length.get()).map_err(|_| FrameError::Truncated)?;
+    bytes.split_at_checked(count).ok_or(FrameError::Truncated)
 }
 
 /// A frame cannot be decoded by the current v1 decoder.
@@ -68,6 +122,8 @@ pub enum FrameError {
     UnsupportedType(VarInt),
     /// The end of CRYPTO data exceeds the 62-bit stream bound.
     CryptoRange,
+    /// The end of STREAM data exceeds the 62-bit stream bound.
+    StreamRange,
 }
 
 impl fmt::Display for FrameError {
@@ -79,6 +135,7 @@ impl fmt::Display for FrameError {
                 write!(out, "unsupported QUIC frame type {}", kind.get())
             }
             Self::CryptoRange => out.write_str("QUIC CRYPTO data exceeds the 62-bit stream bound"),
+            Self::StreamRange => out.write_str("QUIC STREAM data exceeds the 62-bit stream bound"),
         }
     }
 }
@@ -88,6 +145,61 @@ impl std::error::Error for FrameError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_stream_flags_leave_the_correct_suffix() {
+        for flags in 0x08..=0x0f {
+            let mut packet = vec![flags, 0x40, 0x41];
+            if flags & 4 != 0 {
+                packet.extend([0x40, 9]);
+            }
+            if flags & 2 != 0 {
+                packet.push(2);
+            }
+            let start = packet.len();
+            packet.extend([0xda, 0xdb, 1]);
+            let (frame, remaining) = FrameRef::parse(&packet).unwrap();
+            let FrameRef::Stream {
+                id,
+                offset,
+                data,
+                fin,
+            } = frame
+            else {
+                panic!("expected stream data");
+            };
+            assert_eq!(id.get(), 65);
+            assert_eq!(offset.get(), if flags & 4 != 0 { 9 } else { 0 });
+            assert_eq!(fin, flags & 1 != 0);
+            assert_eq!(data.as_ptr(), packet[start..].as_ptr());
+            if flags & 2 != 0 {
+                assert_eq!(data, [0xda, 0xdb]);
+                assert_eq!(FrameRef::parse(remaining), Ok((FrameRef::Ping, &[][..])));
+            } else {
+                assert_eq!(data, [0xda, 0xdb, 1]);
+                assert!(remaining.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stream_rejects_truncation_and_an_invalid_end_but_accepts_empty_fin() {
+        let bytes = [0x0f, 0, 0x40, 0, 2, 0xa0, 0xb0];
+        for i in 0..bytes.len() {
+            assert_eq!(FrameRef::parse(&bytes[..i]), Err(FrameError::Truncated));
+        }
+        let mut bytes = [0xff; 11];
+        bytes[0] = 0x0f;
+        bytes[1] = 0;
+        bytes[10] = 1;
+        assert_eq!(FrameRef::parse(&bytes), Err(FrameError::StreamRange));
+        bytes[10] = 0;
+        let (frame, remaining) = FrameRef::parse(&bytes).unwrap();
+        assert!(remaining.is_empty());
+        assert!(
+            matches!(frame, FrameRef::Stream { offset, data: [], fin: true, .. } if offset.get() == VarInt::MAX)
+        );
+    }
 
     #[test]
     fn reads_consecutive_frames_and_borrows_handshake_data() {

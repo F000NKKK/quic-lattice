@@ -38,6 +38,11 @@ impl StreamId {
         }
     }
 
+    /// Converts an already-checked QUIC integer into a stream identifier.
+    pub const fn from_varint(value: VarInt) -> Self {
+        Self(value)
+    }
+
     /// Constructs an identifier from its 60-bit ordinal and two class bits.
     /// Allocation, ordering and uniqueness are the engine's responsibility.
     pub const fn from_parts(

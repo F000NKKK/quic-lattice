@@ -46,6 +46,9 @@ impl VarIntWidth {
 pub struct VarInt(u64);
 
 impl VarInt {
+    /// Zero, in numerical rather than wire form.
+    pub const ZERO: Self = Self(0);
+
     /// The largest valid QUIC integer.
     pub const MAX: u64 = VarIntWidth::Eight.max_value();
 
