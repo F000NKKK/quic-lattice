@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 description = "Canonical QUIC Lattice facade."
 
+[features]
+linux = ["quic-lattice-platform/linux"]
+windows = ["quic-lattice-platform/windows"]
+macos = ["quic-lattice-platform/macos"]
+
 [dependencies]
 quic-lattice-model.workspace = true
 quic-lattice-platform.workspace = true

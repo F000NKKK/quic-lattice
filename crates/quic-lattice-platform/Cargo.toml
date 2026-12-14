@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 description = "Runtime-independent QUIC endpoint and stream provider contracts."
 
+[features]
+linux = ["async-lattice/linux"]
+windows = ["async-lattice/windows"]
+macos = ["async-lattice/macos"]
+
 [dependencies]
 async-lattice.workspace = true
 quic-lattice-model.workspace = true
