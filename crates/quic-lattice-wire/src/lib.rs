@@ -13,6 +13,8 @@ mod ack_encode;
 pub use ack_encode::{AckEncodeError, ack_encoded_len, encode_ack};
 mod stream_encode;
 pub use stream_encode::{StreamEncodeError, StreamFrameEncoder};
+mod flow_credit;
+pub use flow_credit::{CreditEncodeError, FlowCredit};
 mod frame_ack;
 pub use frame_ack::{AckEcn, AckFrameRef};
 pub use quic_lattice_model::AckRange;

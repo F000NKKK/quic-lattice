@@ -33,6 +33,9 @@ pub enum Direction {
     Unidirectional,
 }
 
+/// Maximum cumulative stream count for any initiator and direction.
+pub const MAX_STREAM_COUNT: u64 = (VarInt::MAX >> 2) + 1;
+
 /// An RFC 9000 stream identifier, scoped to a single connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(VarInt);
@@ -58,7 +61,7 @@ impl StreamId {
         initiator: EndpointRole,
         direction: Direction,
     ) -> Option<Self> {
-        if ordinal > VarInt::MAX >> 2 {
+        if ordinal >= MAX_STREAM_COUNT {
             return None;
         }
         let role = match initiator {

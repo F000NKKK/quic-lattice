@@ -188,7 +188,7 @@ async fn send_short(
     use quic_lattice_platform::packet::{
         OpenShortPacketError, ShortHeader, open_v1_short, seal_v1_short_in_place,
     };
-    use quic_lattice_wire::{FrameRef, StreamFrameEncoder};
+    use quic_lattice_wire::{FlowCredit, FrameRef, StreamFrameEncoder};
 
     let (mut storage, mut other_storage) = ([0; 8], [0; 8]);
     let (mut occupancy, mut other_occupancy) = ([0; 1], [0; 1]);
@@ -227,9 +227,11 @@ async fn send_short(
             wanted_payload.len(),
         )
         .unwrap();
-        let frame_len = frame.encoded_len();
-        let (payload, _) = frame.prepare(&mut packet[data_start..]).unwrap();
+        let credit = FlowCredit::MaxData(VarInt::new(8).unwrap());
+        let frame_len = frame.encoded_len() + credit.encoded_len().unwrap();
+        let (payload, remainder) = frame.prepare(&mut packet[data_start..]).unwrap();
         payload.copy_from_slice(wanted_payload);
+        credit.encode(remainder).unwrap();
         let number = PacketNumber::new(i as u64).unwrap();
         let len = seal_v1_short_in_place(
             &header,
@@ -286,7 +288,10 @@ async fn send_short(
         assert_eq!(fin, end_stream);
         assert_eq!(offset.get(), stream_offset);
         assert_eq!(data, wanted_payload);
-        assert!(tail.is_empty());
+        assert_eq!(
+            FrameRef::parse(tail),
+            Ok((FrameRef::Credit(credit), &[][..]))
+        );
         assert_eq!(
             connection.receive(id, offset, data, fin),
             Ok(if i == 1 { 4 } else { 2 })

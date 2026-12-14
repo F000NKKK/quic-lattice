@@ -1,7 +1,8 @@
 use core::fmt;
 use quic_lattice_model::{StreamId, VarInt};
 
-use crate::AckFrameRef;
+use crate::flow_credit::{MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS_BIDI, MAX_STREAMS_UNI};
+use crate::{AckFrameRef, FlowCredit};
 
 pub(crate) const STREAM_FRAME_BASE: u8 = 0x08;
 pub(crate) const STREAM_FRAME_FIN: u8 = 0x01;
@@ -41,6 +42,8 @@ pub enum FrameRef<'a> {
         /// Whether these bytes end the stream direction.
         fin: bool,
     },
+    /// Credits advertised by the receiver (RFC 9000 §§19.9–19.11).
+    Credit(FlowCredit),
     /// The server's handshake confirmation marker.
     HandshakeDone,
 }
@@ -69,6 +72,10 @@ impl<'a> FrameRef<'a> {
             }
             CRYPTO_TYPE_VALUE => return Self::crypto(rest),
             flags @ 0x08..=0x0f => return Self::stream(flags, rest),
+            MAX_DATA | MAX_STREAM_DATA | MAX_STREAMS_BIDI | MAX_STREAMS_UNI => {
+                let (credit, tail) = FlowCredit::decode(kind.get(), rest)?;
+                (Self::Credit(credit), tail)
+            }
             0x1e => (Self::HandshakeDone, rest),
             _ => return Err(FrameError::UnsupportedType(kind)),
         };
@@ -144,6 +151,8 @@ pub enum FrameError {
     CryptoRange,
     /// The end of STREAM data exceeds the 62-bit stream bound.
     StreamRange,
+    /// MAX_STREAMS exceeds the maximum count for one direction.
+    StreamCountRange,
     /// An acknowledgment range extends before packet zero.
     AckRange,
 }
@@ -158,6 +167,7 @@ impl fmt::Display for FrameError {
             }
             Self::CryptoRange => out.write_str("QUIC CRYPTO data exceeds the 62-bit stream bound"),
             Self::StreamRange => out.write_str("QUIC STREAM data exceeds the 62-bit stream bound"),
+            Self::StreamCountRange => out.write_str("QUIC MAX_STREAMS count exceeds 2^60"),
             Self::AckRange => out.write_str("QUIC ACK range extends before packet zero"),
         }
     }
@@ -168,6 +178,23 @@ impl std::error::Error for FrameError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_flow_credit_and_leaves_the_following_frame() {
+        for fixture in [
+            &[0x10, 0x40, 0x41, 1][..],
+            &[0x11, 4, 0x40, 0x41, 1],
+            &[0x12, 0, 1],
+            &[0x13, 0x40, 0x40, 1],
+        ] {
+            let (_, tail) = FrameRef::parse(fixture).unwrap();
+            assert_eq!(tail.as_ptr(), fixture[fixture.len() - 1..].as_ptr());
+            assert_eq!(FrameRef::parse(tail), Ok((FrameRef::Ping, &[][..])));
+            for i in 0..fixture.len() - 1 {
+                assert_eq!(FrameRef::parse(&fixture[..i]), Err(FrameError::Truncated));
+            }
+        }
+    }
 
     #[test]
     fn all_stream_flags_leave_the_correct_suffix() {
