@@ -43,3 +43,8 @@ loss recovery, Retry, a production stream engine, or HTTP/3.
 The same native UDP fixture exchanges 1‑RTT STREAM frames in both
 directions. Short-packet encryption and decryption operate on the caller's
 buffer; stream scheduling, key updates and stateless resets are not implemented.
+
+The model also provides per-stream receive credit and final-size validation.
+An early FIN does not signal EOF through missing bytes. Callers can borrow
+and consume ready data from the reassembly buffer without another copy.
+Connection credit and stream lifecycle remain separate from this model.

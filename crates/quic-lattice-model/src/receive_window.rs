@@ -106,6 +106,36 @@ impl<'a> ReceiveWindow<'a> {
         Ok(added)
     }
 
+    /// Borrows the next contiguous region without copying. A gap or ring
+    /// boundary ends the borrow; consume bytes to advance the receive offset.
+    pub fn front(&self) -> &[u8] {
+        let first = (self.next % self.capacity) as usize;
+        let count = (first..self.capacity())
+            .take_while(|&slot| self.contains(slot))
+            .count();
+        &self.bytes[first..first + count]
+    }
+
+    /// Advances through bytes at the front of the current contiguous region.
+    /// Returns false without changing anything if the count crosses a gap or wrap.
+    pub fn consume(&mut self, amount: usize) -> bool {
+        let first = (self.next % self.capacity) as usize;
+        let Some(end) = first
+            .checked_add(amount)
+            .filter(|&end| end <= self.capacity())
+        else {
+            return false;
+        };
+        if !(first..end).all(|slot| self.contains(slot)) {
+            return false;
+        }
+        for slot in first..end {
+            self.occupied[slot / 8] &= !Self::mask(slot);
+        }
+        self.next += amount as u64;
+        true
+    }
+
     /// Delivers the contiguous bytes from the next offset, stopping at the
     /// first gap or when `output` is filled. Leaves the unused suffix intact.
     pub fn read(&mut self, output: &mut [u8]) -> usize {

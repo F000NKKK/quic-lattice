@@ -1,0 +1,227 @@
+use core::fmt;
+
+use crate::{ReceiveWindow, ReceiveWindowError, VarInt};
+
+/// Failure admitting a QUIC STREAM range into one receive direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamReceiveError {
+    /// Offset plus payload length is outside the QUIC integer range.
+    Range,
+    /// The frame exceeds the currently advertised per-stream credit.
+    FlowControl,
+    /// A frame contradicts the final size or the highest previously received offset.
+    FinalSize,
+    /// The underlying reassembly buffer refused the fragment.
+    Window(ReceiveWindowError),
+}
+
+impl fmt::Display for StreamReceiveError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Range => out.write_str("QUIC STREAM frame exceeds the 62-bit byte range"),
+            Self::FlowControl => {
+                out.write_str("QUIC STREAM frame exceeds the advertised stream limit")
+            }
+            Self::FinalSize => out.write_str("QUIC STREAM frame contradicts the final size"),
+            Self::Window(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for StreamReceiveError {}
+
+/// Receive-side data and FIN accounting for one QUIC stream direction.
+///
+/// Applies the per-stream limits from RFC 9000 §§4.1 and 4.5.
+/// The caller still handles connection credit, stream roles and limits,
+/// RESET_STREAM, and windows advertised to the peer. Feed only admitted
+/// STREAM frames. The backing buffer and bitmap are provided by the caller.
+pub struct StreamReceive<'a> {
+    window: ReceiveWindow<'a>,
+    limit: VarInt,
+    highest: VarInt,
+    final_size: Option<VarInt>,
+}
+
+impl<'a> StreamReceive<'a> {
+    /// Starts a stream at offset zero, with the supplied advertised byte limit.
+    pub fn new(bytes: &'a mut [u8], occupancy: &'a mut [u8], limit: VarInt) -> Option<Self> {
+        Some(Self {
+            window: ReceiveWindow::new(bytes, occupancy)?,
+            limit,
+            highest: VarInt::ZERO,
+            final_size: None,
+        })
+    }
+
+    /// The current per-stream receive credit, expressed as an absolute byte limit.
+    pub const fn limit(&self) -> VarInt {
+        self.limit
+    }
+
+    /// Raises the limit if the caller advertised higher credit. Never reduces it.
+    pub fn increase_limit(&mut self, limit: VarInt) {
+        self.limit = self.limit.max(limit);
+    }
+
+    /// Highest end offset of any accepted frame, including an empty FIN.
+    pub const fn highest_received(&self) -> VarInt {
+        self.highest
+    }
+
+    /// Final offset learned from FIN, even if an earlier byte gap remains.
+    pub const fn final_size(&self) -> Option<VarInt> {
+        self.final_size
+    }
+
+    /// True only when the application has consumed all bytes through FIN.
+    pub fn is_finished(&self) -> bool {
+        self.final_size == Some(self.window.next_offset())
+    }
+
+    /// The first contiguous readable region of the ring buffer, without copying.
+    /// If this reaches the end of storage, consume it before borrowing again.
+    pub fn front(&self) -> &[u8] {
+        self.window.front()
+    }
+
+    /// Consumes at most the length returned by `front()`. Failure changes nothing.
+    pub fn consume(&mut self, amount: usize) -> bool {
+        self.window.consume(amount)
+    }
+
+    /// Inserts one STREAM frame, returning only the number of newly buffered bytes.
+    /// No receive state changes on failure.
+    pub fn receive(
+        &mut self,
+        offset: VarInt,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<usize, StreamReceiveError> {
+        let end = u64::try_from(data.len())
+            .ok()
+            .and_then(|length| offset.get().checked_add(length))
+            .and_then(VarInt::new)
+            .ok_or(StreamReceiveError::Range)?;
+        if self
+            .final_size
+            .is_some_and(|size| end > size || (fin && end != size))
+            || (fin && end < self.highest)
+        {
+            return Err(StreamReceiveError::FinalSize);
+        }
+        if end > self.limit {
+            return Err(StreamReceiveError::FlowControl);
+        }
+        let added = self
+            .window
+            .insert(offset, data)
+            .map_err(StreamReceiveError::Window)?;
+        self.highest = self.highest.max(end);
+        if fin {
+            self.final_size = Some(end);
+        }
+        Ok(added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(value: u64) -> VarInt {
+        VarInt::new(value).unwrap()
+    }
+
+    #[test]
+    fn early_fin_sets_final_size_without_turning_a_gap_into_eof() {
+        let mut bytes = [0; 8];
+        let mut marks = [0; 1];
+        let mut stream = StreamReceive::new(&mut bytes, &mut marks, at(8)).unwrap();
+        assert_eq!(stream.receive(at(5), b"fg", true), Ok(2));
+        assert_eq!(stream.final_size(), Some(at(7)));
+        assert_eq!(stream.highest_received(), at(7));
+        assert!(!stream.is_finished());
+        assert_eq!(stream.front(), b"");
+        assert_eq!(stream.receive(at(0), b"abcdef", false), Ok(5));
+        assert_eq!(stream.front(), b"abcdefg");
+        assert!(stream.consume(3));
+        assert_eq!(stream.front(), b"defg");
+        assert!(!stream.is_finished());
+        assert!(stream.consume(4));
+        assert!(stream.is_finished());
+        assert_eq!(stream.receive(at(5), b"fg", true), Ok(0));
+        assert!(stream.is_finished());
+    }
+
+    #[test]
+    fn final_size_flow_limit_and_ring_bounds_fail_without_mutating_state() {
+        let mut bytes = [0; 6];
+        let mut marks = [0; 1];
+        let mut stream = StreamReceive::new(&mut bytes, &mut marks, at(8)).unwrap();
+        assert_eq!(
+            stream.receive(at(7), b"x", true),
+            Err(StreamReceiveError::Window(
+                ReceiveWindowError::WindowExceeded
+            ))
+        );
+        assert_eq!(
+            stream.receive(at(8), b"x", true),
+            Err(StreamReceiveError::FlowControl)
+        );
+        assert_eq!(
+            stream.receive(at(VarInt::MAX), b"x", false),
+            Err(StreamReceiveError::Range)
+        );
+        assert_eq!(stream.final_size(), None);
+        assert_eq!(stream.highest_received(), at(0));
+        assert_eq!(stream.receive(at(3), b"d", false), Ok(1));
+        assert_eq!(
+            stream.receive(at(2), b"", true),
+            Err(StreamReceiveError::FinalSize)
+        );
+        assert_eq!(
+            stream.receive(at(0), b"abcX", true),
+            Err(StreamReceiveError::Window(
+                ReceiveWindowError::ConflictingOverlap
+            ))
+        );
+        assert_eq!(stream.highest_received(), at(4));
+        assert_eq!(stream.final_size(), None);
+        assert_eq!(stream.receive(at(0), b"abc", false), Ok(3));
+        assert_eq!(stream.receive(at(4), b"", true), Ok(0));
+        assert_eq!(
+            stream.receive(at(3), b"", true),
+            Err(StreamReceiveError::FinalSize)
+        );
+        assert_eq!(
+            stream.receive(at(4), b"e", false),
+            Err(StreamReceiveError::FinalSize)
+        );
+        assert!(stream.consume(4));
+        assert!(stream.is_finished());
+    }
+
+    #[test]
+    fn exposes_wrapping_storage_without_copying_and_only_raises_credit() {
+        let mut bytes = [0; 5];
+        let ptr = bytes.as_ptr();
+        let mut marks = [0; 1];
+        let mut stream = StreamReceive::new(&mut bytes, &mut marks, at(4)).unwrap();
+        assert_eq!(stream.receive(at(0), b"abcd", false), Ok(4));
+        assert_eq!(stream.front().as_ptr(), ptr);
+        assert!(stream.consume(4));
+        stream.increase_limit(at(9));
+        stream.increase_limit(at(3));
+        assert_eq!(stream.limit(), at(9));
+        assert_eq!(stream.receive(at(4), b"efghi", true), Ok(5));
+        assert_eq!(stream.front(), b"e");
+        assert!(!stream.consume(2));
+        assert_eq!(stream.front().as_ptr(), ptr.wrapping_add(4));
+        assert!(stream.consume(1));
+        assert_eq!(stream.front(), b"fghi");
+        assert_eq!(stream.front().as_ptr(), ptr);
+        assert!(stream.consume(4));
+        assert!(stream.is_finished());
+    }
+}

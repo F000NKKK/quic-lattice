@@ -182,63 +182,93 @@ async fn send_short(
     to: &Peer<'_>,
     tx: &impl UdpSocket,
     rx: &impl UdpSocket,
-    wire_frame: &[u8],
+    message: &[u8; 4],
 ) {
+    use quic_lattice_model::StreamReceive;
     use quic_lattice_platform::packet::{
         OpenShortPacketError, ShortHeader, open_v1_short, seal_v1_short_in_place,
     };
     use quic_lattice_wire::FrameRef;
 
-    let mut packet = [0; 128];
-    let header = ShortHeader::new(to.source, PacketNumberWidth::Two, false, false).unwrap();
-    let data_start = header.payload_offset();
-    packet[data_start..data_start + wire_frame.len()].copy_from_slice(wire_frame);
-    let len = seal_v1_short_in_place(
-        &header,
-        PacketNumber::new(0).unwrap(),
-        wire_frame.len(),
-        &mut packet,
-        &RustlsPacketSealer(&from.application.as_ref().unwrap().local),
-    )
-    .unwrap();
-    tx.send_to(&packet[..len], rx.local_addr().unwrap())
-        .await
+    let mut storage = [0; 8];
+    let mut occupancy = [0; 1];
+    let mut stream =
+        StreamReceive::new(&mut storage, &mut occupancy, VarInt::new(4).unwrap()).unwrap();
+    // Send FIN with the second half first. The peer must not report EOF or
+    // deliver any data until offset zero arrives on the live UDP path.
+    let end = [0x0f, 0, 2, 2, message[2], message[3]];
+    let start = [0x0a, 0, 2, message[0], message[1]];
+    let mut largest = None;
+    for (i, wire_frame) in [&end[..], &start[..]].into_iter().enumerate() {
+        let header = ShortHeader::new(to.source, PacketNumberWidth::Two, false, false).unwrap();
+        let data_start = header.payload_offset();
+        let mut packet = [0; 128];
+        packet[data_start..data_start + wire_frame.len()].copy_from_slice(wire_frame);
+        let number = PacketNumber::new(i as u64).unwrap();
+        let len = seal_v1_short_in_place(
+            &header,
+            number,
+            wire_frame.len(),
+            &mut packet,
+            &RustlsPacketSealer(&from.application.as_ref().unwrap().local),
+        )
         .unwrap();
-    let remote = RustlsPacketOpener(&to.application.as_ref().unwrap().remote);
-    let mut phase_probe = packet;
-    assert!(matches!(
-        open_v1_short(
-            &mut phase_probe[..len],
+        tx.send_to(&packet[..len], rx.local_addr().unwrap())
+            .await
+            .unwrap();
+        let remote = RustlsPacketOpener(&to.application.as_ref().unwrap().remote);
+        let mut phase_probe = packet;
+        assert!(matches!(
+            open_v1_short(
+                &mut phase_probe[..len],
+                to.source.len(),
+                largest,
+                true,
+                &remote
+            ),
+            Err(OpenShortPacketError::KeyPhase),
+        ));
+        let mut buffer = [0; 128];
+        let received = rx.recv_from(&mut buffer).await.unwrap();
+        assert!(!received.truncated);
+        let expected_payload_ptr = buffer[data_start..].as_ptr();
+        let opened = open_v1_short(
+            &mut buffer[..received.len],
             to.source.len(),
-            None,
-            true,
-            &remote
-        ),
-        Err(OpenShortPacketError::KeyPhase),
-    ));
-    let mut buffer = [0; 128];
-    let received = rx.recv_from(&mut buffer).await.unwrap();
-    assert!(!received.truncated);
-    let expected_payload_ptr = buffer[data_start..].as_ptr();
-    let opened = open_v1_short(
-        &mut buffer[..received.len],
-        to.source.len(),
-        None,
-        false,
-        &remote,
-    )
-    .unwrap();
-    assert_eq!(opened.destination_id(), to.source);
-    assert_eq!(opened.number().get(), 0);
-    assert_eq!(opened.payload(), wire_frame);
-    assert_eq!(opened.payload().as_ptr(), expected_payload_ptr);
-    let (FrameRef::Stream { data, fin, id, .. }, tail) = FrameRef::parse(opened.payload()).unwrap()
-    else {
-        panic!("expected application stream");
-    };
-    assert_eq!(id.get(), 0);
-    assert_eq!(data, &wire_frame[3..]);
-    assert!(fin && tail.is_empty());
+            largest,
+            false,
+            &remote,
+        )
+        .unwrap();
+        assert_eq!(opened.destination_id(), to.source);
+        assert_eq!(opened.number(), number);
+        assert_eq!(opened.payload(), wire_frame);
+        assert_eq!(opened.payload().as_ptr(), expected_payload_ptr);
+        let (
+            FrameRef::Stream {
+                offset,
+                data,
+                fin,
+                id,
+            },
+            tail,
+        ) = FrameRef::parse(opened.payload()).unwrap()
+        else {
+            panic!("expected application stream");
+        };
+        assert_eq!(id.get(), 0);
+        assert_eq!(fin, i == 0);
+        assert!(tail.is_empty());
+        assert_eq!(stream.receive(offset, data, fin), Ok(2));
+        if i == 0 {
+            assert!(stream.front().is_empty());
+            assert!(!stream.is_finished());
+        }
+        largest = Some(opened.number());
+    }
+    assert_eq!(stream.front(), message);
+    assert!(stream.consume(message.len()));
+    assert!(stream.is_finished());
 }
 
 #[test]
@@ -318,22 +348,8 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                     && !client.tls.is_handshaking()
                     && !server.tls.is_handshaking()
                 {
-                    send_short(
-                        &client,
-                        &server,
-                        &client_socket,
-                        &server_socket,
-                        b"\x0b\x00\x04ping",
-                    )
-                    .await;
-                    send_short(
-                        &server,
-                        &client,
-                        &server_socket,
-                        &client_socket,
-                        b"\x0b\x00\x04pong",
-                    )
-                    .await;
+                    send_short(&client, &server, &client_socket, &server_socket, b"ping").await;
+                    send_short(&server, &client, &server_socket, &client_socket, b"pong").await;
                     break;
                 }
                 assert!(client_progress || server_progress);
