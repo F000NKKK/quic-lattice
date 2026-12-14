@@ -58,5 +58,8 @@ same packet then sealed in place before native UDP send.
 MAX_DATA, MAX_STREAM_DATA and both directions of MAX_STREAMS can be
 written directly into the caller's packet buffer. The wire layer checks
 the cumulative stream-count bound and leaves the next frame untouched.
-The application driver must choose the allowed packet level, validate
-stream state and apply only increases in peer flow credit.
+The model's bounded `ConnectionSend` applies only increases in peer byte
+credit. It can preflight an outgoing STREAM frame before packet assembly
+and commit its high-watermark charge only after the send succeeds.
+The application driver still chooses the packet level, validates stream
+state and MAX_STREAMS, and schedules retransmissions.

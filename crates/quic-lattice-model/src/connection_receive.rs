@@ -133,14 +133,9 @@ impl<'a> ConnectionReceive<'a> {
         let end = stream
             .validated_end(offset, data.len(), fin)
             .map_err(ConnectionReceiveError::Stream)?;
-        let delta = end.get().saturating_sub(stream.highest_received().get());
-        let next = self
-            .used
-            .get()
-            .checked_add(delta)
-            .and_then(VarInt::new)
-            .filter(|&value| value <= self.limit)
-            .ok_or(ConnectionReceiveError::FlowControl)?;
+        let (next, _) =
+            crate::stream_offsets::charge(self.used, self.limit, stream.highest_received(), end)
+                .ok_or(ConnectionReceiveError::FlowControl)?;
         let added = stream
             .insert_validated(offset, data, fin, end)
             .map_err(ConnectionReceiveError::Stream)?;

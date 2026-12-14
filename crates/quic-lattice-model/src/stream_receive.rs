@@ -108,11 +108,7 @@ impl<'a> StreamReceive<'a> {
         length: usize,
         fin: bool,
     ) -> Result<VarInt, StreamReceiveError> {
-        let end = u64::try_from(length)
-            .ok()
-            .and_then(|length| offset.get().checked_add(length))
-            .and_then(VarInt::new)
-            .ok_or(StreamReceiveError::Range)?;
+        let end = crate::stream_offsets::end(offset, length).ok_or(StreamReceiveError::Range)?;
         if self
             .final_size
             .is_some_and(|size| end > size || (fin && end != size))

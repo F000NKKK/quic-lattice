@@ -4,7 +4,10 @@
 
 mod connection_receive;
 pub use connection_receive::{ConnectionReceive, ConnectionReceiveError};
+mod connection_send;
+pub use connection_send::{ConnectionSend, ConnectionSendError, SendReservation};
 mod ack_history;
+mod stream_offsets;
 pub use ack_history::{AckAdmission, AckHistory, AckRange};
 mod stream_receive;
 pub use stream_receive::{StreamReceive, StreamReceiveError};

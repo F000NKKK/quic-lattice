@@ -9,7 +9,10 @@ use std::{
 };
 
 use async_lattice::native::Runtime;
-use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, VarInt};
+use quic_lattice_model::{
+    AckHistory, ConnectionSend, ConnectionSendError, PacketNumber, PacketNumberWidth, StreamId,
+    VarInt,
+};
 use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
     receive_v1_long, seal_v1_long,
@@ -183,8 +186,10 @@ async fn send_short(
     tx: &impl UdpSocket,
     rx: &impl UdpSocket,
     message: &[u8; 4],
+    send: &mut ConnectionSend,
+    reverse: &mut ConnectionSend,
 ) {
-    use quic_lattice_model::{ConnectionReceive, StreamId};
+    use quic_lattice_model::ConnectionReceive;
     use quic_lattice_platform::packet::{
         OpenShortPacketError, ShortHeader, open_v1_short, seal_v1_short_in_place,
     };
@@ -227,11 +232,34 @@ async fn send_short(
             wanted_payload.len(),
         )
         .unwrap();
-        let credit = FlowCredit::MaxData(VarInt::new(8).unwrap());
-        let frame_len = frame.encoded_len() + credit.encoded_len().unwrap();
-        let (payload, remainder) = frame.prepare(&mut packet[data_start..]).unwrap();
+        let outgoing = send
+            .reserve(
+                stream_id,
+                VarInt::new(stream_offset).unwrap(),
+                wanted_payload.len(),
+            )
+            .unwrap();
+        let credits = [
+            FlowCredit::MaxData(connection.limit()),
+            FlowCredit::MaxStreamData {
+                id: sid,
+                limit: VarInt::new(4).unwrap(),
+            },
+            FlowCredit::MaxStreamData {
+                id: other,
+                limit: VarInt::new(4).unwrap(),
+            },
+        ];
+        let frame_len = frame.encoded_len()
+            + credits
+                .iter()
+                .map(|credit| credit.encoded_len().unwrap())
+                .sum::<usize>();
+        let (payload, mut remainder) = frame.prepare(&mut packet[data_start..]).unwrap();
         payload.copy_from_slice(wanted_payload);
-        credit.encode(remainder).unwrap();
+        for credit in credits {
+            remainder = credit.encode(remainder).unwrap();
+        }
         let number = PacketNumber::new(i as u64).unwrap();
         let len = seal_v1_short_in_place(
             &header,
@@ -244,6 +272,7 @@ async fn send_short(
         tx.send_to(&packet[..len], rx.local_addr().unwrap())
             .await
             .unwrap();
+        assert_eq!(outgoing.commit(), [4, 4, 0][i]);
         let remote = RustlsPacketOpener(&to.application.as_ref().unwrap().remote);
         let mut phase_probe = packet;
         assert!(matches!(
@@ -288,10 +317,22 @@ async fn send_short(
         assert_eq!(fin, end_stream);
         assert_eq!(offset.get(), stream_offset);
         assert_eq!(data, wanted_payload);
-        assert_eq!(
-            FrameRef::parse(tail),
-            Ok((FrameRef::Credit(credit), &[][..]))
-        );
+        let mut tail = tail;
+        for expected in credits {
+            let (FrameRef::Credit(actual), rest) = FrameRef::parse(tail).unwrap() else {
+                panic!("expected flow credit");
+            };
+            assert_eq!(actual, expected);
+            match actual {
+                FlowCredit::MaxData(limit) => reverse.increase_limit(limit),
+                FlowCredit::MaxStreamData { id, limit } => {
+                    reverse.increase_stream_limit(id, limit).unwrap()
+                }
+                _ => panic!("unexpected credit"),
+            }
+            tail = rest;
+        }
+        assert!(tail.is_empty());
         assert_eq!(
             connection.receive(id, offset, data, fin),
             Ok(if i == 1 { 4 } else { 2 })
@@ -392,8 +433,39 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                     && !client.tls.is_handshaking()
                     && !server.tls.is_handshaking()
                 {
-                    send_short(&client, &server, &client_socket, &server_socket, b"ping").await;
-                    send_short(&server, &client, &server_socket, &client_socket, b"pong").await;
+                    let mut cs = ConnectionSend::new(VarInt::new(8).unwrap(), 2);
+                    let mut ss = ConnectionSend::new(VarInt::ZERO, 2);
+                    for id in [StreamId::new(0).unwrap(), StreamId::new(4).unwrap()] {
+                        cs.register(id, VarInt::new(4).unwrap()).unwrap();
+                        ss.register(id, VarInt::ZERO).unwrap();
+                    }
+                    assert!(matches!(
+                        ss.reserve(StreamId::new(0).unwrap(), VarInt::ZERO, 1),
+                        Err(ConnectionSendError::StreamCredit)
+                    ));
+                    send_short(
+                        &client,
+                        &server,
+                        &client_socket,
+                        &server_socket,
+                        b"ping",
+                        &mut cs,
+                        &mut ss,
+                    )
+                    .await;
+                    assert_eq!(ss.limit().get(), 8);
+                    assert_eq!(ss.used(), VarInt::ZERO);
+                    send_short(
+                        &server,
+                        &client,
+                        &server_socket,
+                        &client_socket,
+                        b"pong",
+                        &mut ss,
+                        &mut cs,
+                    )
+                    .await;
+                    assert_eq!(ss.used().get(), 8);
                     break;
                 }
                 assert!(client_progress || server_progress);
