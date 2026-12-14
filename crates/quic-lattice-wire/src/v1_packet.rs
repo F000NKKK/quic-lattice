@@ -1,7 +1,7 @@
 use core::fmt;
-use quic_lattice_model::VarInt;
+use quic_lattice_model::{PacketNumberWidth, VarInt};
 
-use crate::{HeaderError, LongHeaderRef};
+use crate::{HeaderError, LongHeaderRef, V1_MAX_CONNECTION_ID_LEN, VERSION_1};
 
 /// QUIC v1 long packet types with a self-contained Length field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,142 @@ pub enum V1PacketKind {
     /// Handshake packet.
     Handshake,
 }
+
+/// Checked, borrowed fields of an outgoing QUIC v1 long packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V1LongPrefix<'a> {
+    kind: V1PacketKind,
+    destination: &'a [u8],
+    source: &'a [u8],
+    token: &'a [u8],
+}
+
+impl<'a> V1LongPrefix<'a> {
+    /// Validates connection IDs and the presence of a token only in Initial packets.
+    pub fn new(
+        kind: V1PacketKind,
+        destination: &'a [u8],
+        source: &'a [u8],
+        token: &'a [u8],
+    ) -> Result<Self, V1PrefixWriteError> {
+        if destination.len() > V1_MAX_CONNECTION_ID_LEN || source.len() > V1_MAX_CONNECTION_ID_LEN {
+            return Err(V1PrefixWriteError::ConnectionIdTooLong);
+        }
+        if kind != V1PacketKind::Initial && !token.is_empty() {
+            return Err(V1PrefixWriteError::UnexpectedToken);
+        }
+        Ok(Self {
+            kind,
+            destination,
+            source,
+            token,
+        })
+    }
+
+    /// Measures the cleartext prefix before the packet number. The protected
+    /// size includes the number, ciphertext, and tag, as in RFC 9000 §17.2.
+    pub fn encoded_len(
+        &self,
+        width: PacketNumberWidth,
+        protected_size: usize,
+    ) -> Result<usize, V1PrefixWriteError> {
+        self.layout(width, protected_size).map(|layout| layout.0)
+    }
+
+    /// Writes the prefix with the supplied packet-number width, before
+    /// header protection is applied. Does not write any of the protected
+    /// part. The returned suffix (and all output on error) is unchanged.
+    pub fn write<'b>(
+        &self,
+        width: PacketNumberWidth,
+        protected_size: usize,
+        output: &'b mut [u8],
+    ) -> Result<&'b mut [u8], V1PrefixWriteError> {
+        let (size, length, token_size) = self.layout(width, protected_size)?;
+        let (header, remaining) = output
+            .split_at_mut_checked(size)
+            .ok_or(V1PrefixWriteError::ShortOutput)?;
+        let kind = match self.kind {
+            V1PacketKind::Initial => 0,
+            V1PacketKind::ZeroRtt => 1,
+            V1PacketKind::Handshake => 2,
+        };
+        header[0] = 0xc0 | (kind << 4) | (width.bytes() as u8 - 1);
+        header[1..5].copy_from_slice(&VERSION_1.to_be_bytes());
+        let mut tail = &mut header[5..];
+        for id in [self.destination, self.source] {
+            tail[0] = id.len() as u8;
+            let (field, rest) = tail[1..].split_at_mut(id.len());
+            field.copy_from_slice(id);
+            tail = rest;
+        }
+        if let Some(size) = token_size {
+            tail = size.encode(tail).expect("token length was preflighted");
+            let (field, rest) = tail.split_at_mut(self.token.len());
+            field.copy_from_slice(self.token);
+            tail = rest;
+        }
+        length.encode(tail).expect("packet length was preflighted");
+        Ok(remaining)
+    }
+
+    fn layout(
+        &self,
+        width: PacketNumberWidth,
+        protected_size: usize,
+    ) -> Result<(usize, VarInt, Option<VarInt>), V1PrefixWriteError> {
+        fn length(size: usize) -> Result<VarInt, V1PrefixWriteError> {
+            u64::try_from(size)
+                .ok()
+                .and_then(VarInt::new)
+                .ok_or(V1PrefixWriteError::Length)
+        }
+
+        if protected_size < width.bytes() {
+            return Err(V1PrefixWriteError::Length);
+        }
+        let length_field = length(protected_size)?;
+        let mut size =
+            7 + self.destination.len() + self.source.len() + length_field.minimum_width().bytes();
+        let token = if self.kind == V1PacketKind::Initial {
+            let token_len = length(self.token.len())?;
+            size = size
+                .checked_add(self.token.len())
+                .and_then(|n| n.checked_add(token_len.minimum_width().bytes()))
+                .ok_or(V1PrefixWriteError::Length)?;
+            Some(token_len)
+        } else {
+            None
+        };
+        Ok((size, length_field, token))
+    }
+}
+
+/// A failure encoding an unprotected v1 long prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V1PrefixWriteError {
+    /// Either identifier exceeds the QUIC v1 CID length limit.
+    ConnectionIdTooLong,
+    /// Only Initial packets may carry an Initial token.
+    UnexpectedToken,
+    /// The length is outside the QUIC range or cannot hold the number.
+    Length,
+    /// The output slice cannot contain the prefix.
+    ShortOutput,
+}
+
+impl fmt::Display for V1PrefixWriteError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::ConnectionIdTooLong => "QUIC v1 connection ID exceeds 20 bytes",
+            Self::UnexpectedToken => "only a QUIC Initial can contain an Initial token",
+            Self::Length => "invalid QUIC v1 protected packet length",
+            Self::ShortOutput => "insufficient output space for QUIC v1 header",
+        })
+    }
+}
+
+impl std::error::Error for V1PrefixWriteError {}
 
 /// A length-bounded QUIC v1 long packet borrowed from a UDP datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

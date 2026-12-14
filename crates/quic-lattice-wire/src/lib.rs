@@ -15,7 +15,7 @@ mod frame_ack;
 pub use frame_ack::{AckEcn, AckFrameRef};
 pub use quic_lattice_model::AckRange;
 mod v1_packet;
-pub use v1_packet::{V1PacketError, V1PacketKind, V1PacketRef};
+pub use v1_packet::{V1LongPrefix, V1PacketError, V1PacketKind, V1PacketRef, V1PrefixWriteError};
 mod frame;
 pub use frame::{FrameError, FrameRef};
 

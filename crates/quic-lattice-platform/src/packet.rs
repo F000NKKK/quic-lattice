@@ -1,9 +1,14 @@
-//! Open length-bounded QUIC v1 long packets with a selected crypto provider.
+//! Seal and open length-bounded QUIC v1 long packets with a selected crypto provider.
 use core::fmt;
 use quic_lattice_model::{
     AckAdmission, AckHistory, PacketNumber, PacketNumberError, PacketNumberWidth,
 };
 use quic_lattice_wire::{V1PacketError, V1PacketKind, V1PacketRef};
+
+mod seal;
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+pub use seal::RustlsPacketSealer;
+pub use seal::{LongPacketSealing, SealLongPacketError, seal_v1_long};
 
 /// Header and payload protection for one receive direction and packet space.
 pub trait LongPacketProtection {

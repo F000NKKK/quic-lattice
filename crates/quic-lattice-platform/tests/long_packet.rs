@@ -17,13 +17,17 @@ fn hex(bytes: &str) -> Vec<u8> {
         .collect()
 }
 
-fn keys() -> tls_lattice::rustls::quic::Keys {
+fn keys_for(side: Side) -> tls_lattice::rustls::quic::Keys {
     #[cfg(feature = "tls-rustls-ring")]
     #[allow(deprecated)]
     let provider = crypto::ring::default_provider();
     #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
     let provider = crypto::aws_lc_rs::default_provider();
-    v1_initial_keys(&provider, &hex("8394c8f03e515708"), Side::Client).unwrap()
+    v1_initial_keys(&provider, &hex("8394c8f03e515708"), side).unwrap()
+}
+
+fn keys() -> tls_lattice::rustls::quic::Keys {
+    keys_for(Side::Client)
 }
 
 fn server_initial() -> Vec<u8> {
@@ -106,15 +110,17 @@ fn receives_protected_initial_over_native_udp_and_detects_retransmission() {
             let keys = keys();
             let opener = RustlsPacketOpener(&keys.remote);
             let mut history = AckHistory::<4>::new();
-            let datagram = server_initial();
-            sender.send_to(&datagram, address).await.unwrap();
+            let mut datagram = [0; 320];
+            let len = seal_server_initial(&mut datagram);
+            let datagram = &datagram[..len];
+            sender.send_to(datagram, address).await.unwrap();
             let tiny = receiver.recv_from(&mut [0; 32]).await.unwrap();
             assert_eq!(tiny.peer, source);
             assert!(tiny.truncated);
 
             let mut received = [0; 320];
             for first_delivery in [true, false] {
-                sender.send_to(&datagram, address).await.unwrap();
+                sender.send_to(datagram, address).await.unwrap();
                 let meta = receiver.recv_from(&mut received).await.unwrap();
                 assert_eq!(meta.peer, source);
                 assert!(!meta.truncated);
@@ -131,4 +137,115 @@ fn receives_protected_initial_over_native_udp_and_detects_retransmission() {
             assert_eq!(history.ranges().len(), 1);
         })
         .unwrap();
+}
+
+fn seal_server_initial(output: &mut [u8]) -> usize {
+    use quic_lattice_model::{PacketNumber, PacketNumberWidth};
+    use quic_lattice_platform::packet::{RustlsPacketSealer, seal_v1_long};
+    use quic_lattice_wire::V1LongPrefix;
+
+    let plain = hex("02000000000600405a020000560303ee
+        fce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200
+        130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d10
+        81287c834d5311bcf32bb9da1a002b00020304");
+    let keys = keys_for(Side::Server);
+    let source = hex("f067a5502a4262b5");
+    let prefix = V1LongPrefix::new(V1PacketKind::Initial, &[], &source, &[]).unwrap();
+    seal_v1_long(
+        &prefix,
+        PacketNumber::new(1).unwrap(),
+        PacketNumberWidth::Two,
+        &plain,
+        output,
+        &RustlsPacketSealer(&keys.local),
+    )
+    .unwrap()
+}
+
+#[test]
+fn sender_matches_the_rfc_vector_and_leaves_output_suffix_untouched() {
+    let mut buffer = [0x55; 192];
+    let len = seal_server_initial(&mut buffer);
+    assert_eq!(&buffer[..len], server_initial());
+    assert!(buffer[len..].iter().all(|&b| b == 0x55));
+}
+
+#[test]
+fn sender_preflights_lengths_without_clobbering_output() {
+    use quic_lattice_model::{PacketNumber, PacketNumberWidth};
+    use quic_lattice_platform::packet::{RustlsPacketSealer, SealLongPacketError, seal_v1_long};
+    use quic_lattice_wire::{V1LongPrefix, V1PrefixWriteError};
+
+    let keys = keys_for(Side::Server);
+    let seal = RustlsPacketSealer(&keys.local);
+    let number = PacketNumber::new(1).unwrap();
+    let prefix = V1LongPrefix::new(V1PacketKind::Initial, &[], &[1; 8], &[]).unwrap();
+    let mut buffer = [0x55; 35];
+    assert!(matches!(
+        seal_v1_long(
+            &prefix,
+            number,
+            PacketNumberWidth::One,
+            &[],
+            &mut buffer,
+            &seal
+        ),
+        Err(SealLongPacketError::ShortSample)
+    ));
+    assert!(matches!(
+        seal_v1_long(
+            &prefix,
+            number,
+            PacketNumberWidth::Four,
+            &[0; 20],
+            &mut buffer,
+            &seal
+        ),
+        Err(SealLongPacketError::ShortOutput)
+    ));
+    assert_eq!(buffer, [0x55; 35]);
+    assert!(matches!(
+        V1LongPrefix::new(V1PacketKind::Handshake, &[], &[], &[1]),
+        Err(V1PrefixWriteError::UnexpectedToken)
+    ));
+    assert!(matches!(
+        V1LongPrefix::new(V1PacketKind::Initial, &[1; 21], &[], &[]),
+        Err(V1PrefixWriteError::ConnectionIdTooLong)
+    ));
+}
+
+#[test]
+fn sender_accepts_each_packet_number_width_across_ciphertext_lengths() {
+    use quic_lattice_model::{PacketNumber, PacketNumberWidth::*};
+    use quic_lattice_platform::packet::{RustlsPacketSealer, seal_v1_long};
+    use quic_lattice_wire::V1LongPrefix;
+
+    let keys = keys_for(Side::Server);
+    let client = keys_for(Side::Client);
+    let prefix = V1LongPrefix::new(V1PacketKind::Initial, &[], &[1; 8], &[1, 2, 3]).unwrap();
+    let mut buffer = [0x55; 200];
+    let mut largest = None;
+    for (index, width) in [One, Two, Three, Four].into_iter().enumerate() {
+        let n = PacketNumber::new(256 + index as u64).unwrap();
+        let data = &[1; 50][..46 + index];
+        let size = seal_v1_long(
+            &prefix,
+            n,
+            width,
+            data,
+            &mut buffer,
+            &RustlsPacketSealer(&keys.local),
+        )
+        .unwrap();
+        let (packet, remains) = open_v1_long(
+            &mut buffer[..size],
+            largest.or(PacketNumber::new(255)),
+            &RustlsPacketOpener(&client.remote),
+        )
+        .unwrap();
+        assert_eq!(packet.number(), n);
+        assert_eq!(packet.payload(), data);
+        assert!(remains.is_empty());
+        largest = Some(n);
+    }
 }
