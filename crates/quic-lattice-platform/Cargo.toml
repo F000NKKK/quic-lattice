@@ -24,3 +24,4 @@ tls-lattice = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
 async-lattice = { workspace = true, features = ["native"] }
 transport-lattice = { workspace = true, features = ["native"] }
+rcgen.workspace = true

@@ -1,0 +1,285 @@
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc")
+))]
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use async_lattice::native::Runtime;
+use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, VarInt};
+use quic_lattice_platform::packet::{
+    ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
+    receive_v1_long, seal_v1_long,
+};
+use quic_lattice_wire::{V1LongPrefix, V1PacketKind, encode_crypto};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use tls_lattice::rustls::{
+    ClientConfig, RootCertStore, RustlsClient, RustlsServer, ServerConfig, crypto, pki_types,
+    quic::{Connection, KeyChange, Keys, Side, v1_initial_keys},
+};
+use transport_lattice::{
+    NativeProvider,
+    platform::{UdpBind, UdpSocket},
+};
+
+const ORIGINAL_DCID: &[u8] = b"initial0";
+const CLIENT_CID: &[u8] = b"client00";
+const SERVER_CID: &[u8] = b"server00";
+const CLIENT_PARAMS: &[u8] = b"\x0f\x08client00";
+const SERVER_PARAMS: &[u8] = b"\x00\x08initial0\x0f\x08server00";
+
+struct Level<'a> {
+    keys: Option<Keys>,
+    packet_number: u64,
+    send_offset: u64,
+    history: AckHistory<8>,
+    receive: RustlsCryptoReceive<'a>,
+}
+
+impl<'a> Level<'a> {
+    fn new(receive: RustlsCryptoReceive<'a>, keys: Option<Keys>) -> Self {
+        Self {
+            keys,
+            packet_number: 0,
+            send_offset: 0,
+            history: AckHistory::new(),
+            receive,
+        }
+    }
+}
+
+struct Peer<'a> {
+    tls: Connection,
+    source: &'static [u8],
+    destination: &'static [u8],
+    initial: Level<'a>,
+    handshake: Level<'a>,
+    application: Option<Keys>,
+}
+
+async fn flight(
+    from: &mut Peer<'_>,
+    to: &mut Peer<'_>,
+    tx: &impl UdpSocket,
+    rx: &impl UdpSocket,
+) -> bool {
+    let mut handshake = Vec::new();
+    let changes = from.tls.write_hs(&mut handshake);
+    assert!(
+        !handshake.is_empty()
+            || changes.is_some()
+            || from.tls.is_handshaking()
+            || from.application.is_some()
+    );
+    if !handshake.is_empty() {
+        assert!(
+            from.application.is_none(),
+            "test disables post-handshake tickets"
+        );
+        let (kind, sending, receiving) = if from.handshake.keys.is_some() {
+            (
+                V1PacketKind::Handshake,
+                &mut from.handshake,
+                &mut to.handshake,
+            )
+        } else {
+            (V1PacketKind::Initial, &mut from.initial, &mut to.initial)
+        };
+        let prefix = V1LongPrefix::new(kind, from.destination, from.source, &[]).unwrap();
+        let sending_keys = &sending.keys.as_ref().unwrap().local;
+        let receiving_keys = &receiving.keys.as_ref().unwrap().remote;
+        let reordered = kind == V1PacketKind::Handshake;
+        // The AWS-LC ClientHello can exceed one datagram with hybrid key exchange.
+        // Initial starts at offset zero; Handshake fragments are sent out of order.
+        let chunk = if reordered {
+            (handshake.len() / 2).clamp(1, 950)
+        } else {
+            950
+        };
+        let pieces = handshake.len().div_ceil(chunk);
+        for sequence in 0..pieces {
+            let index = if reordered {
+                pieces - 1 - sequence
+            } else {
+                sequence
+            };
+            let start = index * chunk;
+            let data = &handshake[start..(start + chunk).min(handshake.len())];
+            let mut plain = [0; 1200];
+            let rest = encode_crypto(
+                VarInt::new(sending.send_offset + start as u64).unwrap(),
+                data,
+                &mut plain,
+            )
+            .unwrap()
+            .len();
+            let frames = plain.len() - rest;
+            let number = PacketNumber::new(sending.packet_number).unwrap();
+            let width = PacketNumberWidth::Two;
+            let mut datagram = [0; 1400];
+            let data_len = if kind == V1PacketKind::Initial {
+                // Initial datagrams in the fixture always reach the 1200-byte floor.
+                let header = prefix.encoded_len(width, 1200).unwrap();
+                1200 - header - width.bytes() - sending_keys.packet.tag_len()
+            } else {
+                frames
+            };
+            assert!(frames <= data_len);
+            let len = seal_v1_long(
+                &prefix,
+                number,
+                width,
+                &plain[..data_len],
+                &mut datagram,
+                &RustlsPacketSealer(sending_keys),
+            )
+            .unwrap();
+            if kind == V1PacketKind::Initial {
+                assert_eq!(len, 1200);
+            }
+            sending.packet_number += 1;
+            tx.send_to(&datagram[..len], rx.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut buffer = [0; 1400];
+            let meta = rx.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(meta.peer, tx.local_addr().unwrap());
+            assert!(!meta.truncated);
+            let (ReceivedLongPacket::New(packet), tail) = receive_v1_long(
+                &mut buffer[..meta.len],
+                &mut receiving.history,
+                &RustlsPacketOpener(receiving_keys),
+            )
+            .unwrap() else {
+                panic!("unexpected duplicate")
+            };
+            assert!(tail.is_empty());
+            let delivered = receiving.receive.feed(&packet, &mut to.tls).unwrap();
+            if !reordered {
+                assert_eq!(delivered, data.len());
+            } else if start > 0 {
+                assert_eq!(delivered, 0, "gap must block delivery");
+            } else {
+                assert_eq!(delivered, handshake.len());
+            }
+        }
+        sending.send_offset += handshake.len() as u64;
+    }
+    let progressed = !handshake.is_empty() || changes.is_some();
+    match changes {
+        Some(KeyChange::Handshake { keys }) => assert!(from.handshake.keys.replace(keys).is_none()),
+        Some(KeyChange::OneRtt { keys, .. }) => assert!(from.application.replace(keys).is_none()),
+        None => {}
+    }
+    progressed
+}
+
+#[test]
+fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
+    #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
+    let crypto = Arc::new(crypto::ring::default_provider());
+    #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+    let crypto = Arc::new(crypto::aws_lc_rs::default_provider());
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = cert.der().clone();
+    let key = pki_types::PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+    let mut server_config = ServerConfig::builder_with_provider(Arc::clone(&crypto))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    server_config.alpn_protocols = vec![b"h3".to_vec()];
+    server_config.send_tls13_tickets = 0;
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut client_config = ClientConfig::builder_with_provider(Arc::clone(&crypto))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_config.alpn_protocols = vec![b"h3".to_vec()];
+    let client = RustlsClient::new(Arc::new(client_config), "localhost".try_into().unwrap());
+    let server = RustlsServer::new(Arc::new(server_config));
+    let [[mut ci, mut ch], [mut si, mut sh]] = [[[0; 4096]; 2]; 2];
+    let [[mut cim, mut chm], [mut sim, mut shm]] = [[[0; 512]; 2]; 2];
+    let mut client = Peer {
+        tls: client.start_quic_v1(CLIENT_PARAMS.to_vec()).unwrap(),
+        source: CLIENT_CID,
+        destination: ORIGINAL_DCID,
+        initial: Level::new(
+            RustlsCryptoReceive::initial(&mut ci, &mut cim).unwrap(),
+            Some(v1_initial_keys(&crypto, ORIGINAL_DCID, Side::Client).unwrap()),
+        ),
+        handshake: Level::new(
+            RustlsCryptoReceive::handshake(&mut ch, &mut chm).unwrap(),
+            None,
+        ),
+        application: None,
+    };
+    let mut server = Peer {
+        tls: server.start_quic_v1(SERVER_PARAMS.to_vec()).unwrap(),
+        source: SERVER_CID,
+        destination: CLIENT_CID,
+        initial: Level::new(
+            RustlsCryptoReceive::initial(&mut si, &mut sim).unwrap(),
+            Some(v1_initial_keys(&crypto, ORIGINAL_DCID, Side::Server).unwrap()),
+        ),
+        handshake: Level::new(
+            RustlsCryptoReceive::handshake(&mut sh, &mut shm).unwrap(),
+            None,
+        ),
+        application: None,
+    };
+    let mut runtime = Runtime::new().unwrap();
+    let provider = NativeProvider::new(runtime.handle().reactor().clone());
+    runtime
+        .block_on_until(Instant::now() + Duration::from_secs(3), async {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let client_socket = UdpBind::bind(&provider, local).await.unwrap();
+            let server_socket = UdpBind::bind(&provider, local).await.unwrap();
+            for _ in 0..12 {
+                let client_progress =
+                    flight(&mut client, &mut server, &client_socket, &server_socket).await;
+                let server_progress =
+                    flight(&mut server, &mut client, &server_socket, &client_socket).await;
+                if client.application.is_some()
+                    && server.application.is_some()
+                    && !client.tls.is_handshaking()
+                    && !server.tls.is_handshaking()
+                {
+                    break;
+                }
+                assert!(client_progress || server_progress);
+                if server.handshake.keys.is_some() {
+                    client.destination = SERVER_CID;
+                }
+            }
+        })
+        .unwrap();
+    assert!(!client.tls.is_handshaking() && !server.tls.is_handshaking());
+    assert!(client.application.is_some() && server.application.is_some());
+    assert_eq!(client.tls.alpn_protocol(), Some(&b"h3"[..]));
+    assert_eq!(server.tls.alpn_protocol(), Some(&b"h3"[..]));
+    assert_eq!(client.tls.quic_transport_parameters(), Some(SERVER_PARAMS));
+    assert_eq!(server.tls.quic_transport_parameters(), Some(CLIENT_PARAMS));
+    let label = b"quic-lattice native handshake test";
+    assert_eq!(
+        client
+            .tls
+            .export_keying_material([0; 32], label, None)
+            .unwrap(),
+        server
+            .tls
+            .export_keying_material([0; 32], label, None)
+            .unwrap(),
+    );
+    assert!(client.handshake.history.ranges()[0].largest >= 1);
+    assert!(server.handshake.history.ranges()[0].largest >= 1);
+}
