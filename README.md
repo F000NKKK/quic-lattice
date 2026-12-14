@@ -61,5 +61,7 @@ the cumulative stream-count bound and leaves the next frame untouched.
 The model's bounded `ConnectionSend` applies only increases in peer byte
 credit. It can preflight an outgoing STREAM frame before packet assembly
 and commit its high-watermark charge only after the send succeeds.
-The application driver still chooses the packet level, validates stream
-state and MAX_STREAMS, and schedules retransmissions.
+The allocation-free `StreamOpening` model checks cumulative MAX_STREAMS
+per initiator and direction, including streams opened implicitly by a
+higher stream ID. The application driver still chooses the packet level,
+validates individual stream lifecycle state, and schedules retransmissions.
