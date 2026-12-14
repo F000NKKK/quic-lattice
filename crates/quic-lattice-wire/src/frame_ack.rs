@@ -1,23 +1,12 @@
-use quic_lattice_model::VarInt;
+use quic_lattice_model::{AckRange, VarInt};
 
 use crate::frame::{FrameError, field};
 
-/// One inclusive packet-number range, in the packet space of the ACK.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AckRange {
-    /// Lowest acknowledged packet number in this range.
-    pub smallest: u64,
-    /// Highest acknowledged packet number in this range.
-    pub largest: u64,
-}
-
-impl AckRange {
-    fn from_length(largest: u64, length: VarInt) -> Result<Self, FrameError> {
-        let smallest = largest
-            .checked_sub(length.get())
-            .ok_or(FrameError::AckRange)?;
-        Ok(Self { smallest, largest })
-    }
+fn from_length(largest: u64, length: VarInt) -> Result<AckRange, FrameError> {
+    let smallest = largest
+        .checked_sub(length.get())
+        .ok_or(FrameError::AckRange)?;
+    Ok(AckRange { smallest, largest })
 }
 
 /// Cumulative Explicit Congestion Notification counters, scoped to one packet space.
@@ -51,7 +40,7 @@ impl<'a> AckFrameRef<'a> {
         let (delay, rest) = field(rest)?;
         let (count, rest) = field(rest)?;
         let (first_length, start) = field(rest)?;
-        let first = AckRange::from_length(largest.get(), first_length)?;
+        let first = from_length(largest.get(), first_length)?;
 
         let count = usize::try_from(count.get()).map_err(|_| FrameError::Truncated)?;
         // Each additional range costs at least two bytes. Never loop based
@@ -119,7 +108,7 @@ fn additional_range(previous: AckRange, bytes: &[u8]) -> Result<(AckRange, &[u8]
         .smallest
         .checked_sub(gap.get() + 2)
         .ok_or(FrameError::AckRange)?;
-    Ok((AckRange::from_length(largest, length)?, rest))
+    Ok((from_length(largest, length)?, rest))
 }
 
 struct AckRanges<'a> {
