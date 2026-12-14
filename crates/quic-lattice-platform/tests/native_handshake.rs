@@ -10,14 +10,14 @@ use std::{
 
 use async_lattice::native::Runtime;
 use quic_lattice_model::{
-    AckHistory, ConnectionSend, ConnectionSendError, PacketNumber, PacketNumberWidth, StreamId,
-    VarInt,
+    AckHistory, ConnectionSend, ConnectionSendError, Direction, EndpointRole, PacketNumber,
+    PacketNumberWidth, StreamId, StreamOpening, VarInt,
 };
 use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
     receive_v1_long, seal_v1_long,
 };
-use quic_lattice_wire::{V1LongPrefix, V1PacketKind, encode_crypto};
+use quic_lattice_wire::{V1LongPrefix, V1PacketKind, decode_initial_credit, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tls_lattice::rustls::{
     ClientConfig, RootCertStore, RustlsClient, RustlsServer, ServerConfig, crypto, pki_types,
@@ -32,7 +32,9 @@ const ORIGINAL_DCID: &[u8] = b"initial0";
 const CLIENT_CID: &[u8] = b"client00";
 const SERVER_CID: &[u8] = b"server00";
 const CLIENT_PARAMS: &[u8] = b"\x0f\x08client00";
-const SERVER_PARAMS: &[u8] = b"\x00\x08initial0\x0f\x08server00";
+// Connection ID parameters plus initial byte/stream opening credit.
+const SERVER_PARAMS: &[u8] =
+    b"\x00\x08initial0\x0f\x08server00\x04\x01\x08\x06\x01\x04\x08\x01\x02";
 
 struct Level<'a> {
     keys: Option<Keys>,
@@ -433,12 +435,36 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                     && !client.tls.is_handshaking()
                     && !server.tls.is_handshaking()
                 {
-                    let mut cs = ConnectionSend::new(VarInt::new(8).unwrap(), 2);
-                    let mut ss = ConnectionSend::new(VarInt::ZERO, 2);
-                    for id in [StreamId::new(0).unwrap(), StreamId::new(4).unwrap()] {
-                        cs.register(id, VarInt::new(4).unwrap()).unwrap();
-                        ss.register(id, VarInt::ZERO).unwrap();
+                    // Only use extension values once TLS has authenticated both flights.
+                    let server_credit =
+                        decode_initial_credit(client.tls.quic_transport_parameters().unwrap())
+                            .unwrap();
+                    let client_credit =
+                        decode_initial_credit(server.tls.quic_transport_parameters().unwrap())
+                            .unwrap();
+                    let mut cs = ConnectionSend::new(server_credit.max_data, 2);
+                    let mut ss = ConnectionSend::new(client_credit.max_data, 2);
+                    let mut opens = StreamOpening::new(
+                        EndpointRole::Client,
+                        Direction::Bidirectional,
+                        server_credit.opening_limit(Direction::Bidirectional),
+                    )
+                    .unwrap();
+                    for expected in [0, 4] {
+                        let id = opens.open_next().unwrap();
+                        assert_eq!(id.get(), expected);
+                        cs.register(
+                            id,
+                            server_credit.send_limit(id, EndpointRole::Server).unwrap(),
+                        )
+                        .unwrap();
+                        ss.register(
+                            id,
+                            client_credit.send_limit(id, EndpointRole::Client).unwrap(),
+                        )
+                        .unwrap();
                     }
+                    assert!(opens.open_next().is_err());
                     assert!(matches!(
                         ss.reserve(StreamId::new(0).unwrap(), VarInt::ZERO, 1),
                         Err(ConnectionSendError::StreamCredit)
