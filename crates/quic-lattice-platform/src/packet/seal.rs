@@ -70,19 +70,7 @@ pub fn seal_v1_long<P: LongPacketSealing>(
     output: &mut [u8],
     protection: &P,
 ) -> Result<usize, SealLongPacketError<P::Error>> {
-    let width_bytes = width.bytes();
-    let tag_len = protection.tag_len();
-    let sample_len = protection.sample_len();
-    let protected = width_bytes
-        .checked_add(payload.len())
-        .and_then(|n| n.checked_add(tag_len))
-        .ok_or(SealLongPacketError::Prefix(V1PrefixWriteError::Length))?;
-    if protected
-        .checked_sub(4)
-        .is_none_or(|available| available < sample_len)
-    {
-        return Err(SealLongPacketError::ShortSample);
-    }
+    let protected = protected_size(width, payload.len(), protection)?;
     let offset = prefix
         .encoded_len(width, protected)
         .map_err(SealLongPacketError::Prefix)?;
@@ -92,14 +80,47 @@ pub fn seal_v1_long<P: LongPacketSealing>(
     let packet = output
         .get_mut(..len)
         .ok_or(SealLongPacketError::ShortOutput)?;
-    let protected_part = prefix
+    prefix
         .write(width, protected, packet)
         .map_err(SealLongPacketError::Prefix)?;
-    let number_at = &mut protected_part[..width_bytes];
+    let start = offset + width.bytes();
+    packet[start..start + payload.len()].copy_from_slice(payload);
+    protect_in_place(packet, offset, number, width, payload.len(), protection)?;
+    Ok(len)
+}
+
+pub(super) fn protected_size<P: LongPacketSealing>(
+    width: PacketNumberWidth,
+    payload_len: usize,
+    protection: &P,
+) -> Result<usize, SealLongPacketError<P::Error>> {
+    let protected = width
+        .bytes()
+        .checked_add(payload_len)
+        .and_then(|n| n.checked_add(protection.tag_len()))
+        .ok_or(SealLongPacketError::Prefix(V1PrefixWriteError::Length))?;
+    if protected
+        .checked_sub(4)
+        .is_none_or(|available| available < protection.sample_len())
+    {
+        return Err(SealLongPacketError::ShortSample);
+    }
+    Ok(protected)
+}
+
+pub(super) fn protect_in_place<P: LongPacketSealing>(
+    packet: &mut [u8],
+    offset: usize,
+    number: PacketNumber,
+    width: PacketNumberWidth,
+    payload_len: usize,
+    protection: &P,
+) -> Result<(), SealLongPacketError<P::Error>> {
+    let width_bytes = width.bytes();
+    let number_at = &mut packet[offset..offset + width_bytes];
     number_at.copy_from_slice(&number.get().to_be_bytes()[8 - width_bytes..]);
     let (header, encrypted) = packet.split_at_mut(offset + width_bytes);
-    let (body, tag) = encrypted.split_at_mut(payload.len());
-    body.copy_from_slice(payload);
+    let (body, tag) = encrypted.split_at_mut(payload_len);
     protection
         .seal_payload(number, header, body, tag)
         .map_err(SealLongPacketError::Protection)?;
@@ -110,12 +131,11 @@ pub fn seal_v1_long<P: LongPacketSealing>(
         .expect("a v1 prefix contains a first byte");
     protection
         .protect_header(
-            &sample_and_suffix[..sample_len],
+            &sample_and_suffix[..protection.sample_len()],
             first,
             &mut rest[offset - 1..offset - 1 + width_bytes],
         )
-        .map_err(SealLongPacketError::Protection)?;
-    Ok(len)
+        .map_err(SealLongPacketError::Protection)
 }
 
 /// Adapter for local-direction keys supplied by TLS Lattice.

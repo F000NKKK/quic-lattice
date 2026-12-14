@@ -10,12 +10,17 @@ mod crypto_receive;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use crypto_receive::{CryptoReceiveError, RustlsCryptoReceive};
 
+mod short;
+pub use short::{
+    OpenShortPacketError, OpenedShortPacket, SealShortPacketError, ShortHeader, open_v1_short,
+    seal_v1_short_in_place,
+};
 mod seal;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use seal::RustlsPacketSealer;
 pub use seal::{LongPacketSealing, SealLongPacketError, seal_v1_long};
 
-/// Header and payload protection for one receive direction and packet space.
+/// Shared header and payload protection for one receive direction and packet space.
 pub trait LongPacketProtection {
     /// An error from the cryptographic provider.
     type Error: std::error::Error + 'static;
@@ -113,6 +118,37 @@ pub fn open_v1_long<'a, P: LongPacketProtection>(
     let kind = packet.kind();
     let length = packet.wire().len();
     let (packet, remaining) = datagram.split_at_mut(length);
+    let OpenedPayload {
+        number,
+        header,
+        payload,
+    } = open_protected(packet, offset, largest_verified, protection)?;
+    if header[0] & 0x0c != 0 {
+        return Err(OpenLongPacketError::ReservedBits);
+    }
+    Ok((
+        OpenedLongPacket {
+            kind,
+            number,
+            header,
+            payload,
+        },
+        remaining,
+    ))
+}
+
+struct OpenedPayload<'a> {
+    number: PacketNumber,
+    header: &'a [u8],
+    payload: &'a [u8],
+}
+
+fn open_protected<'a, P: LongPacketProtection>(
+    packet: &'a mut [u8],
+    offset: usize,
+    largest_verified: Option<PacketNumber>,
+    protection: &P,
+) -> Result<OpenedPayload<'a>, OpenLongPacketError<P::Error>> {
     // RFC 9001 §5.4.2 starts the sample after the largest possible number field.
     let sample_start = offset + 4;
     let (protected_header, ciphertext) = packet
@@ -138,23 +174,15 @@ pub fn open_v1_long<'a, P: LongPacketProtection>(
     };
     let (number, _) = PacketNumber::decode(candidates, width, largest_verified)
         .map_err(OpenLongPacketError::Number)?;
-    let reserved_bits = *first & 0x0c;
     let (header, protected_payload) = packet.split_at_mut(offset + width.bytes());
     let payload = protection
         .open_payload(number, header, protected_payload)
         .map_err(OpenLongPacketError::Protection)?;
-    if reserved_bits != 0 {
-        return Err(OpenLongPacketError::ReservedBits);
-    }
-    Ok((
-        OpenedLongPacket {
-            kind,
-            number,
-            header,
-            payload,
-        },
-        remaining,
-    ))
+    Ok(OpenedPayload {
+        number,
+        header,
+        payload,
+    })
 }
 
 /// Result of admitting a verified long packet into one packet-number space.

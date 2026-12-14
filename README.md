@@ -39,4 +39,7 @@ Initial or Handshake bytes into the chosen TLS provider. A native UDP
 loopback fixture completes an authenticated TLS 1.3 exchange and negotiates
 `h3` with reversed CRYPTO fragments, using caller-provided receive storage.
 The fixture is not a production connection driver: it does not implement
-loss recovery, Retry, 1-RTT stream traffic, or HTTP/3.
+loss recovery, Retry, a production stream engine, or HTTP/3.
+The same native UDP fixture exchanges 1‑RTT STREAM frames in both
+directions. Short-packet encryption and decryption operate on the caller's
+buffer; stream scheduling, key updates and stateless resets are not implemented.
