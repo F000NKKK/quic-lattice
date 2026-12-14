@@ -1,8 +1,8 @@
 //! QUIC invariant headers and selected v1 frames.
 //!
-//! These are structural views of the first packet of a datagram, not
-//! authentication or a packet boundary finder. Version-specific bits,
-//! cryptographic protection and coalescing are not parsed.
+//! These are structural views of datagram headers and v1 packet boundaries, not
+//! authentication. Protected bits, cryptographic verification and non-v1
+//! packet boundaries are not parsed.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -12,6 +12,8 @@ pub use ack_encode::{AckEncodeError, ack_encoded_len, encode_ack};
 mod frame_ack;
 pub use frame_ack::{AckEcn, AckFrameRef};
 pub use quic_lattice_model::AckRange;
+mod v1_packet;
+pub use v1_packet::{V1PacketError, V1PacketKind, V1PacketRef};
 mod frame;
 pub use frame::{FrameError, FrameRef};
 
