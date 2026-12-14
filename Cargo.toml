@@ -9,7 +9,7 @@ license = "MPL-2.0"
 repository = "https://github.com/F000NKKK/quic-lattice"
 
 [workspace.dependencies]
-async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "43ce39424d9275c33772ca91965222e12ca60d81", version = "0.1.0", default-features = false }
+async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "0fef4b8037c03c31c023cb918f0bccc629599532", version = "0.1.0", default-features = false }
 quic-lattice-model = { path = "crates/quic-lattice-model", version = "0.1.0" }
 quic-lattice-platform = { path = "crates/quic-lattice-platform", version = "0.1.0" }
 quic-lattice-wire = { path = "crates/quic-lattice-wire", version = "0.1.0" }
