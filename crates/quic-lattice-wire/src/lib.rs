@@ -7,6 +7,8 @@
 #![warn(missing_docs)]
 
 use core::fmt;
+mod frame_ack;
+pub use frame_ack::{AckEcn, AckFrameRef, AckRange};
 mod frame;
 pub use frame::{FrameError, FrameRef};
 

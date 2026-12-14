@@ -1,6 +1,8 @@
 use core::fmt;
 use quic_lattice_model::{StreamId, VarInt};
 
+use crate::AckFrameRef;
+
 /// Selected frame variants of QUIC v1 (RFC 9000 §19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameRef<'a> {
@@ -11,6 +13,8 @@ pub enum FrameRef<'a> {
     },
     /// A PING frame.
     Ping,
+    /// Acknowledged packet ranges and optional ECN counters.
+    Ack(AckFrameRef<'a>),
     /// Handshake bytes at an offset within an encryption level.
     Crypto {
         /// Offset within that level's cryptographic byte stream.
@@ -51,6 +55,10 @@ impl<'a> FrameRef<'a> {
                 (Self::Padding { count }, &bytes[count..])
             }
             1 => (Self::Ping, rest),
+            kind @ (2 | 3) => {
+                let (ack, tail) = AckFrameRef::parse(rest, kind == 3)?;
+                (Self::Ack(ack), tail)
+            }
             6 => return Self::crypto(rest),
             flags @ 0x08..=0x0f => return Self::stream(flags, rest),
             0x1e => (Self::HandshakeDone, rest),
@@ -92,7 +100,7 @@ impl<'a> FrameRef<'a> {
     }
 }
 
-fn field(bytes: &[u8]) -> Result<(VarInt, &[u8]), FrameError> {
+pub(crate) fn field(bytes: &[u8]) -> Result<(VarInt, &[u8]), FrameError> {
     VarInt::decode(bytes)
         .map(|(value, _, rest)| (value, rest))
         .map_err(|_| FrameError::Truncated)
@@ -124,6 +132,8 @@ pub enum FrameError {
     CryptoRange,
     /// The end of STREAM data exceeds the 62-bit stream bound.
     StreamRange,
+    /// An acknowledgment range extends before packet zero.
+    AckRange,
 }
 
 impl fmt::Display for FrameError {
@@ -136,6 +146,7 @@ impl fmt::Display for FrameError {
             }
             Self::CryptoRange => out.write_str("QUIC CRYPTO data exceeds the 62-bit stream bound"),
             Self::StreamRange => out.write_str("QUIC STREAM data exceeds the 62-bit stream bound"),
+            Self::AckRange => out.write_str("QUIC ACK range extends before packet zero"),
         }
     }
 }
@@ -229,8 +240,8 @@ mod tests {
         }
         assert_eq!(FrameRef::parse(&[0x40, 1]), Err(FrameError::NonMinimalType));
         assert_eq!(
-            FrameRef::parse(&[2, 1]),
-            Err(FrameError::UnsupportedType(VarInt::new(2).unwrap()))
+            FrameRef::parse(&[4, 1]),
+            Err(FrameError::UnsupportedType(VarInt::new(4).unwrap()))
         );
     }
 
