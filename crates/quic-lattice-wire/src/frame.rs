@@ -3,6 +3,9 @@ use quic_lattice_model::{StreamId, VarInt};
 
 use crate::AckFrameRef;
 
+pub(crate) const CRYPTO_FRAME_TYPE: u8 = 0x06;
+const CRYPTO_TYPE_VALUE: u64 = CRYPTO_FRAME_TYPE as u64;
+
 /// Selected frame variants of QUIC v1 (RFC 9000 §19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameRef<'a> {
@@ -59,7 +62,7 @@ impl<'a> FrameRef<'a> {
                 let (ack, tail) = AckFrameRef::parse(rest, kind == 3)?;
                 (Self::Ack(ack), tail)
             }
-            6 => return Self::crypto(rest),
+            CRYPTO_TYPE_VALUE => return Self::crypto(rest),
             flags @ 0x08..=0x0f => return Self::stream(flags, rest),
             0x1e => (Self::HandshakeDone, rest),
             _ => return Err(FrameError::UnsupportedType(kind)),
@@ -106,13 +109,17 @@ pub(crate) fn field(bytes: &[u8]) -> Result<(VarInt, &[u8]), FrameError> {
         .map_err(|_| FrameError::Truncated)
 }
 
+pub(crate) const fn in_stream_bounds(offset: VarInt, length: VarInt) -> bool {
+    length.get() <= VarInt::MAX - offset.get()
+}
+
 fn payload(
     offset: VarInt,
     length: VarInt,
     bytes: &[u8],
     range_error: FrameError,
 ) -> Result<(&[u8], &[u8]), FrameError> {
-    if length.get() > VarInt::MAX - offset.get() {
+    if !in_stream_bounds(offset, length) {
         return Err(range_error);
     }
     let count = usize::try_from(length.get()).map_err(|_| FrameError::Truncated)?;

@@ -7,6 +7,8 @@
 #![warn(missing_docs)]
 
 use core::fmt;
+mod crypto_encode;
+pub use crypto_encode::{CryptoEncodeError, crypto_encoded_len, encode_crypto};
 mod ack_encode;
 pub use ack_encode::{AckEncodeError, ack_encoded_len, encode_ack};
 mod frame_ack;
