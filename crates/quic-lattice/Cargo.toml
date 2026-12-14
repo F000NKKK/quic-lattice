@@ -1,0 +1,13 @@
+[package]
+name = "quic-lattice"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical QUIC Lattice facade."
+
+[dependencies]
+quic-lattice-model.workspace = true
+quic-lattice-platform.workspace = true
+quic-lattice-wire.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "quic-lattice-wire"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Borrowed views of the QUIC invariant headers and selected v1 frames."
+
+[dependencies]
+quic-lattice-model.workspace = true
