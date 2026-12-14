@@ -1,6 +1,8 @@
 //! Open length-bounded QUIC v1 long packets with a selected crypto provider.
 use core::fmt;
-use quic_lattice_model::{PacketNumber, PacketNumberError, PacketNumberWidth};
+use quic_lattice_model::{
+    AckAdmission, AckHistory, PacketNumber, PacketNumberError, PacketNumberWidth,
+};
 use quic_lattice_wire::{V1PacketError, V1PacketKind, V1PacketRef};
 
 /// Header and payload protection for one receive direction and packet space.
@@ -143,6 +145,40 @@ pub fn open_v1_long<'a, P: LongPacketProtection>(
         },
         remaining,
     ))
+}
+
+/// Result of admitting a verified long packet into one packet-number space.
+#[derive(Debug)]
+pub enum ReceivedLongPacket<'a> {
+    /// Newly received packet, whose plaintext may be delivered.
+    New(OpenedLongPacket<'a>),
+    /// The packet number was already delivered; no plaintext is exposed.
+    Duplicate,
+    /// The packet number is below the retained range history.
+    TooOld,
+}
+
+/// Opens and admits one packet, exposing plaintext only for new packet numbers.
+///
+/// The caller chooses matching keys and history for the packet space and drops
+/// transport-truncated datagrams before calling. The history is not changed by
+/// failed packet protection; Initial protection alone does not establish identity.
+pub fn receive_v1_long<'a, P: LongPacketProtection, const N: usize>(
+    datagram: &'a mut [u8],
+    history: &mut AckHistory<N>,
+    protection: &P,
+) -> Result<(ReceivedLongPacket<'a>, &'a mut [u8]), OpenLongPacketError<P::Error>> {
+    let largest_verified = history
+        .ranges()
+        .first()
+        .and_then(|range| PacketNumber::new(range.largest));
+    let (packet, remaining) = open_v1_long(datagram, largest_verified, protection)?;
+    let admitted = match history.record(packet.number()) {
+        AckAdmission::New => ReceivedLongPacket::New(packet),
+        AckAdmission::Duplicate => ReceivedLongPacket::Duplicate,
+        AckAdmission::TooOld => ReceivedLongPacket::TooOld,
+    };
+    Ok((admitted, remaining))
 }
 
 /// Adapter for remote-direction keys supplied by TLS Lattice.

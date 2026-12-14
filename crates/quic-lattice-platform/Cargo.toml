@@ -20,3 +20,7 @@ async-lattice.workspace = true
 quic-lattice-model.workspace = true
 quic-lattice-wire.workspace = true
 tls-lattice = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
+async-lattice = { workspace = true, features = ["native"] }
+transport-lattice = { workspace = true, features = ["native"] }

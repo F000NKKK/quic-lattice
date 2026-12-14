@@ -23,3 +23,8 @@ The platform's length-bounded long-packet receive path uses the common wire
 parser and packet-number model. Select `tls-rustls-ring` or
 `tls-rustls-aws-lc` to open packets with remote-direction keys from TLS
 Lattice. This is not a UDP driver, QUIC connection or HTTP/3 implementation.
+
+The receive admission API can also take a per-space ACK history and will
+only deliver plaintext for new packet numbers after successful verification.
+A Linux loopback test exercises the receive path via native Transport and
+Async Lattice; no connection establishment or retransmission engine is implied.

@@ -81,3 +81,54 @@ fn refuses_the_wrong_direction_and_does_not_read_a_sample_from_the_next_packet()
     ));
     assert_eq!(short, before);
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn receives_protected_initial_over_native_udp_and_detects_retransmission() {
+    use async_lattice::native::Runtime;
+    use quic_lattice_model::AckHistory;
+    use quic_lattice_platform::packet::{ReceivedLongPacket, receive_v1_long};
+    use std::time::{Duration, Instant};
+    use transport_lattice::{
+        NativeProvider,
+        platform::{UdpBind, UdpSocket},
+    };
+
+    let mut runtime = Runtime::new().unwrap();
+    let provider = NativeProvider::new(runtime.handle().reactor().clone());
+    runtime
+        .block_on_until(Instant::now() + Duration::from_secs(3), async {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let receiver = UdpBind::bind(&provider, local).await.unwrap();
+            let sender = UdpBind::bind(&provider, local).await.unwrap();
+            let address = receiver.local_addr().unwrap();
+            let source = sender.local_addr().unwrap();
+            let keys = keys();
+            let opener = RustlsPacketOpener(&keys.remote);
+            let mut history = AckHistory::<4>::new();
+            let datagram = server_initial();
+            sender.send_to(&datagram, address).await.unwrap();
+            let tiny = receiver.recv_from(&mut [0; 32]).await.unwrap();
+            assert_eq!(tiny.peer, source);
+            assert!(tiny.truncated);
+
+            let mut received = [0; 320];
+            for first_delivery in [true, false] {
+                sender.send_to(&datagram, address).await.unwrap();
+                let meta = receiver.recv_from(&mut received).await.unwrap();
+                assert_eq!(meta.peer, source);
+                assert!(!meta.truncated);
+                assert_eq!(meta.len, datagram.len());
+                let (packet, tail) =
+                    receive_v1_long(&mut received[..meta.len], &mut history, &opener).unwrap();
+                match (packet, first_delivery) {
+                    (ReceivedLongPacket::New(packet), true) => assert_eq!(packet.number().get(), 1),
+                    (ReceivedLongPacket::Duplicate, false) => {}
+                    _ => panic!("unexpected admission"),
+                }
+                assert!(tail.is_empty());
+            }
+            assert_eq!(history.ranges().len(), 1);
+        })
+        .unwrap();
+}
