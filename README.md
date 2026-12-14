@@ -50,3 +50,7 @@ and consume ready data from the reassembly buffer without another copy.
 A bounded connection registry additionally accounts for MAX_DATA across
 registered streams. Stream initiation, reset and retirement remain separate
 from these receive models.
+
+The STREAM encoder preflights its header and lends a payload slice inside
+the packet buffer. Application bytes can be written there directly and the
+same packet then sealed in place before native UDP send.

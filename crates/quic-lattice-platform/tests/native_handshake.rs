@@ -188,7 +188,7 @@ async fn send_short(
     use quic_lattice_platform::packet::{
         OpenShortPacketError, ShortHeader, open_v1_short, seal_v1_short_in_place,
     };
-    use quic_lattice_wire::FrameRef;
+    use quic_lattice_wire::{FrameRef, StreamFrameEncoder};
 
     let (mut storage, mut other_storage) = ([0; 8], [0; 8]);
     let (mut occupancy, mut other_occupancy) = ([0; 1], [0; 1]);
@@ -208,23 +208,33 @@ async fn send_short(
         .unwrap();
     // Charge stream zero's whole final offset even though only its tail arrived.
     // The second stream must still make progress while zero is missing its start.
-    let end = [0x0f, 0, 2, 2, message[2], message[3]];
-    let separate = [0x0b, 4, 4, message[0], message[1], message[2], message[3]];
-    let start = [0x0a, 0, 2, message[0], message[1]];
     let mut largest = None;
-    for (i, wire_frame) in [&end[..], &separate[..], &start[..]]
-        .into_iter()
-        .enumerate()
+    for (i, (stream_id, stream_offset, end_stream, wanted_payload)) in [
+        (sid, 2, true, &message[2..]),
+        (other, 0, true, &message[..]),
+        (sid, 0, false, &message[..2]),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let header = ShortHeader::new(to.source, PacketNumberWidth::Two, false, false).unwrap();
         let data_start = header.payload_offset();
         let mut packet = [0; 128];
-        packet[data_start..data_start + wire_frame.len()].copy_from_slice(wire_frame);
+        let frame = StreamFrameEncoder::new(
+            stream_id,
+            VarInt::new(stream_offset).unwrap(),
+            end_stream,
+            wanted_payload.len(),
+        )
+        .unwrap();
+        let frame_len = frame.encoded_len();
+        let (payload, _) = frame.prepare(&mut packet[data_start..]).unwrap();
+        payload.copy_from_slice(wanted_payload);
         let number = PacketNumber::new(i as u64).unwrap();
         let len = seal_v1_short_in_place(
             &header,
             number,
-            wire_frame.len(),
+            frame_len,
             &mut packet,
             &RustlsPacketSealer(&from.application.as_ref().unwrap().local),
         )
@@ -258,7 +268,7 @@ async fn send_short(
         .unwrap();
         assert_eq!(opened.destination_id(), to.source);
         assert_eq!(opened.number(), number);
-        assert_eq!(opened.payload(), wire_frame);
+        assert_eq!(opened.payload().len(), frame_len);
         assert_eq!(opened.payload().as_ptr(), expected_payload_ptr);
         let (
             FrameRef::Stream {
@@ -272,8 +282,10 @@ async fn send_short(
         else {
             panic!("expected application stream");
         };
-        assert_eq!(id, if i == 1 { other } else { sid });
-        assert_eq!(fin, i < 2);
+        assert_eq!(id, stream_id);
+        assert_eq!(fin, end_stream);
+        assert_eq!(offset.get(), stream_offset);
+        assert_eq!(data, wanted_payload);
         assert!(tail.is_empty());
         assert_eq!(
             connection.receive(id, offset, data, fin),

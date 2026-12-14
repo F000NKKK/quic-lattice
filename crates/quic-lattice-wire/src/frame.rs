@@ -3,6 +3,11 @@ use quic_lattice_model::{StreamId, VarInt};
 
 use crate::AckFrameRef;
 
+pub(crate) const STREAM_FRAME_BASE: u8 = 0x08;
+pub(crate) const STREAM_FRAME_FIN: u8 = 0x01;
+pub(crate) const STREAM_FRAME_LEN: u8 = 0x02;
+pub(crate) const STREAM_FRAME_OFFSET: u8 = 0x04;
+
 pub(crate) const CRYPTO_FRAME_TYPE: u8 = 0x06;
 const CRYPTO_TYPE_VALUE: u64 = CRYPTO_FRAME_TYPE as u64;
 
@@ -79,12 +84,12 @@ impl<'a> FrameRef<'a> {
 
     fn stream(flags: u64, bytes: &'a [u8]) -> Result<(Self, &'a [u8]), FrameError> {
         let (id, rest) = field(bytes)?;
-        let (offset, rest) = if flags & 0x04 != 0 {
+        let (offset, rest) = if flags & u64::from(STREAM_FRAME_OFFSET) != 0 {
             field(rest)?
         } else {
             (VarInt::ZERO, rest)
         };
-        let (length, rest) = if flags & 0x02 != 0 {
+        let (length, rest) = if flags & u64::from(STREAM_FRAME_LEN) != 0 {
             field(rest)?
         } else {
             let length = u64::try_from(rest.len()).map_err(|_| FrameError::StreamRange)?;
@@ -96,7 +101,7 @@ impl<'a> FrameRef<'a> {
                 id: StreamId::from_varint(id),
                 offset,
                 data,
-                fin: flags & 1 != 0,
+                fin: flags & u64::from(STREAM_FRAME_FIN) != 0,
             },
             remaining,
         ))
