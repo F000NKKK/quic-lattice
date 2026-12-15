@@ -25,6 +25,10 @@ mod sent_packets;
 pub use sent_packets::{ApplyAckError, RecordSendError, SentPacket, SentPackets};
 mod rtt;
 pub use rtt::{AckDelayPolicy, RttEstimator, RttSample};
+mod recovery_timer;
+pub use recovery_timer::{
+    PacketNumberSpace, ProbePhase, RecoveryAction, RecoveryDeadline, RecoveryTimers, SpaceTimers,
+};
 mod varint;
 pub use varint::{VarInt, VarIntError, VarIntWidth};
 

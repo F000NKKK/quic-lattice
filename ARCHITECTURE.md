@@ -41,7 +41,11 @@ The driver owns ACK eligibility evidence, path selection, clocks and scheduling.
 A separate bounded send journal per number space retains in-flight metadata,
 applies verified ACK ranges before loss assessment, and returns the earliest
 loss deadline in the driver's monotonic epoch. Backpressure never evicts an
-outstanding packet. The driver validates skipped numbers and owns frame replay.
+outstanding packet. The driver validates skipped numbers and owns frame replay. A pure recovery
+timer selector prefers pending time-threshold loss detection to PTO and computes
+probe deadlines with shared backoff. It excludes Application Data PTO before
+handshake confirmation and does not arm a blocked server's PTO. The driver owns
+key transitions, idle timeout, backoff resets, and the actual probe send.
 See [RFC 9002 §6.1](https://www.rfc-editor.org/rfc/rfc9002#section-6.1).
 
 Only a future connection driver will own handshake progression, stream
