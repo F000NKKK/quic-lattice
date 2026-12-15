@@ -35,8 +35,9 @@ pub struct AckRecovery {
 
 /// Shared recovery estimates for a connection using one active network path.
 ///
-/// Send journals remain scoped to packet number spaces. The driver validates
-/// ACKs (including skipped numbers) and supplies active-path journals; this
+/// Send journals remain scoped to packet number spaces. The driver authenticates
+/// ACKs and supplies active-path journals with exact history or equivalent
+/// validation of skipped numbers; this
 /// state does not infer a path from packet numbers or sample a different path.
 /// It does not own sockets, check keys, or retransmit frames.
 #[derive(Debug)]

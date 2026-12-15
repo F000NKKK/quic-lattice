@@ -1,7 +1,7 @@
-use core::fmt;
+use core::{fmt, time::Duration};
 use quic_lattice_model::{
-    ConnectionSend, ConnectionSendError, PacketNumber, PacketNumbers, SendReservation, StreamId,
-    VarInt,
+    ConnectionSend, ConnectionSendError, PacketNumber, PacketNumbers, RecordSendError,
+    SendReservation, SentPacket, SentPacketReservation, SentPackets, StreamId, VarInt,
 };
 use quic_lattice_wire::{StreamEncodeError, StreamFrameEncoder};
 
@@ -29,6 +29,8 @@ pub enum StreamPacketError<E> {
     Frame(StreamEncodeError),
     /// Stream/connection flow credit refused admission.
     Credit(ConnectionSendError),
+    /// Recovery bookkeeping refused admission before sealing.
+    Journal(RecordSendError),
     /// Application Data packet numbers were exhausted.
     NumberExhausted,
     /// Packet size preflight or protection failed.
@@ -40,6 +42,7 @@ impl<E: fmt::Display> fmt::Display for StreamPacketError<E> {
         match self {
             Self::Frame(error) => fmt::Display::fmt(error, out),
             Self::Credit(error) => fmt::Display::fmt(error, out),
+            Self::Journal(error) => write!(out, "QUIC send journal refused admission: {error:?}"),
             Self::NumberExhausted => out.write_str("QUIC application packet numbers exhausted"),
             Self::Seal(error) => fmt::Display::fmt(error, out),
         }
@@ -76,6 +79,61 @@ impl SealedStream<'_, '_> {
     pub fn commit(self) -> u64 {
         self.reservation.commit()
     }
+}
+
+/// A protected STREAM datagram with both send reservations held.
+///
+/// Commit after an accepted atomic datagram send; dropping releases both
+/// reservations. The packet number remains retired in either case.
+#[must_use = "send and commit explicitly, or drop to release both reservations"]
+pub struct TrackedStream<'bytes, 'credit, 'journal> {
+    packet: SealedStream<'bytes, 'credit>,
+    flight: SentPacketReservation<'journal>,
+}
+
+impl TrackedStream<'_, '_, '_> {
+    /// Application Data packet number assigned during sealing.
+    pub const fn number(&self) -> PacketNumber {
+        self.packet.number()
+    }
+
+    /// Exact datagram bytes.
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.packet.as_bytes()
+    }
+
+    /// Records the accepted packet and returns its cumulative-byte charge.
+    pub fn commit(self) -> u64 {
+        self.flight.commit();
+        self.packet.commit()
+    }
+}
+
+/// Reserves recovery bookkeeping before sealing a STREAM packet.
+///
+/// The state tuple is (packet number allocator, flow credit, send journal)
+/// for the same application number space. Use the same monotonic time epoch
+/// as recovery. A full journal does not consume packet numbers or credit.
+/// Commit the returned reservations together only after UDP accepts the send.
+pub fn seal_tracked_stream_v1_short<'bytes, 'credit, 'journal, P: LongPacketSealing>(
+    header: &ShortHeader<'_>,
+    chunk: StreamChunk<'_>,
+    state: (
+        &mut PacketNumbers,
+        &'credit mut ConnectionSend,
+        &'journal mut SentPackets,
+    ),
+    sent_at: Duration,
+    output: &'bytes mut [u8],
+    protection: &P,
+) -> Result<TrackedStream<'bytes, 'credit, 'journal>, StreamPacketError<P::Error>> {
+    let (numbers, credit, journal) = state;
+    let number = numbers.peek().ok_or(StreamPacketError::NumberExhausted)?;
+    let flight = journal
+        .reserve_ack_eliciting_send(SentPacket { number, sent_at })
+        .map_err(StreamPacketError::Journal)?;
+    let packet = seal_stream_v1_short(header, chunk, numbers, credit, output, protection)?;
+    Ok(TrackedStream { packet, flight })
 }
 
 /// Preflights, lays out and seals one STREAM frame in caller-owned storage.
@@ -267,5 +325,79 @@ mod tests {
         assert_eq!(datagram.as_bytes().len(), 24);
         assert_eq!(datagram.commit(), 0);
         assert_eq!(&out[24..], &[0xcc; 8]);
+    }
+
+    #[test]
+    fn journal_backpressure_does_not_skip_the_next_number() {
+        let v = |value| VarInt::new(value).unwrap();
+        let id = StreamId::new(0).unwrap();
+        let header = ShortHeader::new(
+            b"dst",
+            quic_lattice_model::PacketNumberWidth::One,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut credit = ConnectionSend::new(v(1), 1);
+        credit.register(id, v(1)).unwrap();
+        let mut numbers = PacketNumbers::new();
+        let mut journal = SentPackets::with_exact_history(1, 0);
+        let mut out = [0xcc; 32];
+        let sealer = Sealer {
+            fail: false,
+            last: Cell::new(None),
+        };
+        let empty = StreamChunk {
+            id,
+            offset: VarInt::ZERO,
+            fin: true,
+            data: b"",
+        };
+        let sent = seal_tracked_stream_v1_short(
+            &header,
+            empty,
+            (&mut numbers, &mut credit, &mut journal),
+            Duration::ZERO,
+            &mut out,
+            &sealer,
+        )
+        .unwrap();
+        assert_eq!(sent.number().get(), 0);
+        sent.commit();
+        let previous = out;
+        assert!(matches!(
+            seal_tracked_stream_v1_short(
+                &header,
+                empty,
+                (&mut numbers, &mut credit, &mut journal),
+                Duration::ZERO,
+                &mut out,
+                &sealer
+            ),
+            Err(StreamPacketError::Journal(RecordSendError::Full))
+        ));
+        assert_eq!(out, previous);
+        assert_eq!(numbers.peek().unwrap().get(), 1);
+        assert_eq!(sealer.last.get().unwrap().get(), 0);
+        journal
+            .apply_validated_ack(
+                &[quic_lattice_model::AckRange {
+                    smallest: 0,
+                    largest: 0,
+                }],
+                |_| {},
+            )
+            .unwrap();
+        let next = seal_tracked_stream_v1_short(
+            &header,
+            empty,
+            (&mut numbers, &mut credit, &mut journal),
+            Duration::ZERO,
+            &mut out,
+            &sealer,
+        )
+        .unwrap();
+        assert_eq!(next.number().get(), 1);
+        next.commit();
     }
 }

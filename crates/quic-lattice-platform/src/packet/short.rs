@@ -4,7 +4,10 @@ use quic_lattice_wire::{HeaderError, ShortHeaderRef, V1_MAX_CONNECTION_ID_LEN};
 
 mod stream;
 
-pub use stream::{SealedStream, StreamChunk, StreamPacketError, seal_stream_v1_short};
+pub use stream::{
+    SealedStream, StreamChunk, StreamPacketError, TrackedStream, seal_stream_v1_short,
+    seal_tracked_stream_v1_short,
+};
 
 use super::{
     LongPacketProtection, LongPacketSealing, OpenLongPacketError, OpenedPayload,

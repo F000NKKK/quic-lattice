@@ -18,6 +18,8 @@ pub struct SentPacket {
 pub enum RecordSendError {
     /// No more in-flight records fit; resolve existing records before sending.
     Full,
+    /// A new skipped-number range would exceed the exact history budget.
+    GapHistoryFull,
     /// Packet numbers must increase and send timestamps must not decrease.
     OutOfOrder,
 }
@@ -29,6 +31,8 @@ pub enum ApplyAckError {
     InvalidRanges,
     /// The largest number exceeds the last recorded send in this space.
     BeyondLastSend,
+    /// An exact journal found at least one never-sent number in the ACK.
+    AcknowledgesUnsent,
 }
 
 /// Newly acknowledged send metadata for an authenticated ACK frame.
@@ -76,12 +80,32 @@ impl ProbeFlight {
     }
 }
 
+/// A preflighted ACK-eliciting send holding the journal until UDP accepts it.
+///
+/// Dropping without committing leaves both the flight and send history unchanged.
+#[must_use = "commit only after the datagram has been accepted"]
+pub struct SentPacketReservation<'a> {
+    journal: &'a mut SentPackets,
+    packet: SentPacket,
+    gap: Option<AckRange>,
+}
+
+impl SentPacketReservation<'_> {
+    /// Records a successfully sent packet. No new check or allocation is needed.
+    pub fn commit(self) {
+        self.journal
+            .finish_record(self.packet, self.gap, true, true);
+    }
+}
+
 /// A caller-sized journal. Keep one per Initial, Handshake and Application
 /// Data packet number space. This stores metadata only, never packet bytes.
 #[derive(Debug)]
 pub struct SentPackets {
     capacity: usize,
     outstanding: Vec<Outstanding>,
+    gaps: Option<Vec<AckRange>>,
+    gap_capacity: usize,
     last_sent: Option<SentPacket>,
     largest_acked: Option<PacketNumber>,
     probe_flight: ProbeFlight,
@@ -94,10 +118,43 @@ impl SentPackets {
         Self {
             capacity,
             outstanding: Vec::with_capacity(capacity),
+            gaps: None,
+            gap_capacity: 0,
             last_sent: None,
             largest_acked: None,
             probe_flight: ProbeFlight::default(),
         }
+    }
+
+    /// Enables exact ACK validation from packet zero, using bounded storage.
+    ///
+    /// Record every successfully sent packet in this space, including ACK-only
+    /// packets, and none of the abandoned drafts. Each run of unsent numbers
+    /// costs one slot even across ACK or loss. When the budget is exhausted,
+    /// another gap is refused before sending rather than forgotten. Contiguous
+    /// sends still fit if there is room for their in-flight metadata.
+    pub fn with_exact_history(capacity: usize, gap_capacity: usize) -> Self {
+        Self {
+            gaps: Some(Vec::with_capacity(gap_capacity)),
+            gap_capacity,
+            ..Self::new(capacity)
+        }
+    }
+
+    /// Reserves journal space before submitting an ACK-eliciting datagram.
+    ///
+    /// Use the same monotonic time epoch as recovery. The journal cannot be
+    /// changed until this reservation is dropped or committed.
+    pub fn reserve_ack_eliciting_send(
+        &mut self,
+        packet: SentPacket,
+    ) -> Result<SentPacketReservation<'_>, RecordSendError> {
+        let gap = self.prepare_record(packet, true)?;
+        Ok(SentPacketReservation {
+            journal: self,
+            packet,
+            gap,
+        })
     }
 
     /// Retained in-flight packets in increasing packet-number order.
@@ -148,16 +205,51 @@ impl SentPackets {
         in_flight: bool,
         ack_eliciting: bool,
     ) -> Result<(), RecordSendError> {
+        let gap = self.prepare_record(packet, in_flight)?;
+        self.finish_record(packet, gap, in_flight, ack_eliciting);
+        Ok(())
+    }
+
+    fn prepare_record(
+        &self,
+        packet: SentPacket,
+        in_flight: bool,
+    ) -> Result<Option<AckRange>, RecordSendError> {
         if self
             .last_sent
             .is_some_and(|last| packet.number <= last.number || packet.sent_at < last.sent_at)
         {
             return Err(RecordSendError::OutOfOrder);
         }
-        if in_flight {
-            if !self.can_record_in_flight() {
-                return Err(RecordSendError::Full);
+        if in_flight && !self.can_record_in_flight() {
+            return Err(RecordSendError::Full);
+        }
+        let first = self.last_sent.map_or(0, |last| last.number.get() + 1);
+        if let Some(gaps) = &self.gaps
+            && first < packet.number.get()
+        {
+            if gaps.len() == self.gap_capacity {
+                return Err(RecordSendError::GapHistoryFull);
             }
+            return Ok(Some(AckRange {
+                smallest: first,
+                largest: packet.number.get() - 1,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn finish_record(
+        &mut self,
+        packet: SentPacket,
+        gap: Option<AckRange>,
+        in_flight: bool,
+        ack_eliciting: bool,
+    ) {
+        if let (Some(gaps), Some(gap)) = (&mut self.gaps, gap) {
+            gaps.push(gap);
+        }
+        if in_flight {
             self.outstanding.push(Outstanding {
                 packet,
                 ack_eliciting,
@@ -168,13 +260,12 @@ impl SentPackets {
             }
         }
         self.last_sent = Some(packet);
-        Ok(())
     }
 
     /// Applies authenticated ACK ranges, largest first, from this space.
-    /// The driver must first check the ranges acknowledge only issued
-    /// numbers, including any skipped numbers below the send watermark.
-    /// This journal does not retain all issued numbers or authenticate ACKs.
+    /// An exact journal also checks for skipped numbers below the watermark.
+    /// Otherwise the driver must supply this validation. Neither mode
+    /// authenticates packets; pass only ACKs from authenticated plaintext.
     ///
     /// Reports each newly acknowledged outstanding packet exactly once,
     /// in ascending order. Call this before detecting losses for that ACK.
@@ -224,6 +315,16 @@ impl SentPackets {
         let highest = PacketNumber::new(first.largest)
             .filter(|number| self.last_sent.is_some_and(|sent| *number <= sent.number))
             .ok_or(ApplyAckError::BeyondLastSend)?;
+        if let Some(gaps) = &self.gaps
+            && !gaps.is_empty()
+            && ranges.clone().any(|range| {
+                let index = gaps.partition_point(|gap| gap.largest < range.smallest);
+                gaps.get(index)
+                    .is_some_and(|gap| gap.smallest <= range.largest)
+            })
+        {
+            return Err(ApplyAckError::AcknowledgesUnsent);
+        }
         self.largest_acked = self.largest_acked.max(Some(highest));
 
         let mut ranges = ranges.peekable();
@@ -445,5 +546,92 @@ mod tests {
             .unwrap();
         assert_eq!(sent.detect_losses(now, thresholds(), |_, _| panic!()), None);
         assert_eq!(sent.outstanding().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod exact_history_tests {
+    use super::*;
+
+    fn send(n: u64) -> SentPacket {
+        SentPacket {
+            number: PacketNumber::new(n).unwrap(),
+            sent_at: Duration::from_nanos(n),
+        }
+    }
+
+    fn range(smallest: u64, largest: u64) -> AckRange {
+        AckRange { smallest, largest }
+    }
+
+    #[test]
+    fn exact_history_checks_every_range_before_retiring_any_packet() {
+        let mut journal = SentPackets::with_exact_history(2, 2);
+        // Packet 1 was sent but not tracked in flight; 0 and 4..=6 never left.
+        journal.record_send(send(1), false).unwrap();
+        journal.record_ack_eliciting_send(send(2)).unwrap();
+        journal.record_send(send(3), false).unwrap();
+        journal.record_ack_eliciting_send(send(7)).unwrap();
+
+        for rejected in [
+            [range(7, 7), range(0, 3)],
+            [range(7, 7), range(3, 5)],
+            [range(6, 7), range(1, 3)],
+        ] {
+            assert_eq!(
+                journal.apply_validated_ack(&rejected, |_| panic!("must be atomic")),
+                Err(ApplyAckError::AcknowledgesUnsent)
+            );
+            assert_eq!(journal.largest_acked(), None);
+            assert_eq!(journal.outstanding().len(), 2);
+        }
+
+        let valid = [range(7, 7), range(1, 3)];
+        let mut acked = Vec::new();
+        journal
+            .apply_validated_ack(&valid, |packet| acked.push(packet))
+            .unwrap();
+        assert_eq!(acked, [send(2), send(7)]);
+        journal
+            .apply_validated_ack(&valid, |_| panic!("already retired"))
+            .unwrap();
+        assert_eq!(
+            journal.apply_validated_ack(&[range(5, 5)], |_| panic!()),
+            Err(ApplyAckError::AcknowledgesUnsent)
+        );
+    }
+
+    #[test]
+    fn canceled_reservation_does_not_spend_gap_capacity_or_report_a_send() {
+        let mut journal = SentPackets::with_exact_history(1, 1);
+        {
+            let _abandoned = journal.reserve_ack_eliciting_send(send(1)).unwrap();
+        }
+        assert_eq!(journal.outstanding().len(), 0);
+        journal
+            .reserve_ack_eliciting_send(send(2))
+            .unwrap()
+            .commit();
+        assert_eq!(
+            journal.apply_validated_ack(&[range(1, 2)], |_| panic!()),
+            Err(ApplyAckError::AcknowledgesUnsent)
+        );
+        journal.apply_validated_ack(&[range(2, 2)], |_| {}).unwrap();
+        assert!(matches!(
+            journal.reserve_ack_eliciting_send(send(4)),
+            Err(RecordSendError::GapHistoryFull)
+        ));
+        assert_eq!(
+            journal.apply_validated_ack(&[range(4, 4)], |_| panic!()),
+            Err(ApplyAckError::BeyondLastSend)
+        );
+        journal
+            .reserve_ack_eliciting_send(send(3))
+            .unwrap()
+            .commit();
+        assert!(matches!(
+            journal.reserve_ack_eliciting_send(send(4)),
+            Err(RecordSendError::Full)
+        ));
     }
 }

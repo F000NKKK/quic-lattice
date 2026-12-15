@@ -58,7 +58,8 @@ outstanding packet. The ACK range cursor borrows wire bytes and passes directly
 to the journal; range order is checked before mutation, with no intermediate
 collection. The journal reports whether the frame's largest retained packet
 was newly acknowledged and whether any newly acknowledged packet elicited an
-ACK. The driver still validates skipped numbers, filters path evidence, and
+ACK. Exact journals validate skipped numbers; otherwise the driver does.
+The driver filters path evidence and
 owns frame replay.
 A pure recovery timer selector prefers pending time-threshold loss detection to PTO and computes
 probe deadlines with shared backoff. It reads the journal's most recent
@@ -70,6 +71,12 @@ key transitions, idle timeout and the actual probe send. The connection-wide
 backoff model counts completed probe rounds and applies validated ACK and
 key-discard transitions; reading a deadline never advances it.
 See [RFC 9002 §6.1](https://www.rfc-editor.org/rfc/rfc9002#section-6.1).
+
+Exact send history keeps a bounded list of skipped ranges from packet zero.
+It rejects ACKs for unsent numbers before RTT or loss updates. It refuses a
+new gap before UDP submission when its budget is exhausted rather than
+forgetting old gaps. A STREAM datagram can reserve both flow credit and a
+journal entry, committing both only after the send is accepted.
 
 A portable path recovery coordinator applies valid ACK ranges to the selected
 space, takes an RTT sample from newly acknowledged metadata, updates backoff,

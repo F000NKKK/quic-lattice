@@ -1,10 +1,13 @@
+use std::time::{Duration, Instant};
+
 use quic_lattice_model::{
-    AckHistory, ConnectionReceive, ConnectionSend, InitialCredit, PacketNumberWidth, PacketNumbers,
+    AckDelayPolicy, AckEvent, AckHistory, ConnectionReceive, ConnectionSend, InitialCredit,
+    PacketNumber, PacketNumberWidth, PacketNumbers, PathRecovery, RttEstimator, SentPackets,
     StreamId, VarInt,
 };
 use quic_lattice_platform::packet::{
     ReceiveShortPacketError, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer,
-    ShortHeader, StreamChunk, receive_v1_short, seal_stream_v1_short,
+    ShortHeader, StreamChunk, receive_v1_short, seal_tracked_stream_v1_short,
 };
 use quic_lattice_wire::FrameRef;
 use transport_lattice::platform::UdpSocket;
@@ -29,7 +32,9 @@ pub(super) async fn exchange(
     receiver
         .register(id, &mut window, &mut occupancy, limits.bidi_remote)
         .unwrap();
-    let mut history = AckHistory::<4>::new();
+    let mut history = AckHistory::<8>::new();
+    let mut sent = SentPackets::with_exact_history(2, 1);
+    let epoch = Instant::now();
     let header = ShortHeader::new(server.source, PacketNumberWidth::One, false, false).unwrap();
     let seal = RustlsPacketSealer(&client.application.as_ref().unwrap().local);
     let open = RustlsPacketOpener(&server.application.as_ref().unwrap().remote);
@@ -43,15 +48,30 @@ pub(super) async fn exchange(
     };
 
     // Abandon locally after sealing: credit stays available, the nonce does not.
-    let draft =
-        seal_stream_v1_short(&header, data, &mut numbers, &mut credit, &mut out, &seal).unwrap();
+    let draft = seal_tracked_stream_v1_short(
+        &header,
+        data,
+        (&mut numbers, &mut credit, &mut sent),
+        epoch.elapsed(),
+        &mut out,
+        &seal,
+    )
+    .unwrap();
     assert_eq!(draft.number().get(), 0);
     {
         let _abandoned = draft;
     }
     assert_eq!(credit.used(), VarInt::ZERO);
-    let packet =
-        seal_stream_v1_short(&header, data, &mut numbers, &mut credit, &mut out, &seal).unwrap();
+    assert_eq!(sent.outstanding().len(), 0);
+    let packet = seal_tracked_stream_v1_short(
+        &header,
+        data,
+        (&mut numbers, &mut credit, &mut sent),
+        epoch.elapsed(),
+        &mut out,
+        &seal,
+    )
+    .unwrap();
     assert_eq!(packet.number().get(), 1);
     let len = packet.as_bytes().len();
     tx.send_to(packet.as_bytes(), rx.local_addr().unwrap())
@@ -141,8 +161,15 @@ pub(super) async fn exchange(
         fin: true,
         data: b"",
     };
-    let packet =
-        seal_stream_v1_short(&header, fin, &mut numbers, &mut credit, &mut out, &seal).unwrap();
+    let packet = seal_tracked_stream_v1_short(
+        &header,
+        fin,
+        (&mut numbers, &mut credit, &mut sent),
+        epoch.elapsed(),
+        &mut out,
+        &seal,
+    )
+    .unwrap();
     assert_eq!(packet.number().get(), 2);
     tx.send_to(packet.as_bytes(), rx.local_addr().unwrap())
         .await
@@ -182,5 +209,53 @@ pub(super) async fn exchange(
     assert!(receiver.stream(id).unwrap().is_finished());
     assert_eq!(history.ranges()[0].smallest, 1);
     assert_eq!(history.ranges()[0].largest, 2);
+    assert_eq!(credit.used(), v(3));
+
+    // The reverse direction sends a real encrypted ACK for both accepted
+    // packets. The abandoned reservation never made it into either history.
+    let mut ack_buffer = [0; 128];
+    let ack = super::acks::exchange_ack(
+        client,
+        server,
+        (tx, rx),
+        &history,
+        PacketNumber::new(0).unwrap(),
+        None,
+        &mut ack_buffer,
+    )
+    .await;
+    let now = epoch.elapsed();
+    let mut recovery = PathRecovery::new(RttEstimator::default(), Duration::from_millis(1));
+    let event = AckEvent {
+        now,
+        received_at: now,
+        ack_delay: Duration::ZERO,
+        delay_policy: AckDelayPolicy::Ignore,
+        peer_validated_local_address: true,
+    };
+    let mut expected = [1, 2].into_iter();
+    let first = recovery
+        .receive_ack(
+            &mut sent,
+            ack.ranges(),
+            event,
+            |packet| assert_eq!(Some(packet.number.get()), expected.next()),
+            |_, _| panic!("both packets are acknowledged"),
+        )
+        .unwrap();
+    assert_eq!(expected.next(), None);
+    assert!(first.sample.is_some());
+    let repeated = recovery
+        .receive_ack(
+            &mut sent,
+            ack.ranges(),
+            event,
+            |_| panic!("retired sends must not be reported again"),
+            |_, _| panic!("no packets remain in flight"),
+        )
+        .unwrap();
+    assert!(repeated.sample.is_none());
+    assert_eq!(sent.outstanding().len(), 0);
+    assert_eq!(sent.last_ack_eliciting_send(), None);
     assert_eq!(credit.used(), v(3));
 }
