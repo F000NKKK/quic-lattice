@@ -19,6 +19,8 @@ mod receive_window;
 pub use receive_window::{ReceiveWindow, ReceiveWindowError};
 mod packet_number;
 pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth};
+mod loss_threshold;
+pub use loss_threshold::{LossAssessment, LossThresholds};
 mod varint;
 pub use varint::{VarInt, VarIntError, VarIntWidth};
 

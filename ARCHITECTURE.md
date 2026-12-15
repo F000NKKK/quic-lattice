@@ -31,6 +31,11 @@ caller-provided storage; ready slices can be borrowed until consumed.
 Structural parsing, authentication, flow control and application delivery
 have separate boundaries.
 
+The loss-threshold model classifies one outstanding packet using verified
+ACK evidence from the same packet number space and caller-supplied RTT
+estimates. It does not own RTT sampling, sent packets, clocks or scheduling.
+See [RFC 9002 §6.1](https://www.rfc-editor.org/rfc/rfc9002#section-6.1).
+
 Only a future connection driver will own handshake progression, stream
 lifecycle, loss recovery, pacing, path state and socket scheduling.
 
