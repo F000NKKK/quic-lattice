@@ -35,7 +35,9 @@ driver. Models can be used without a network or cryptography provider.
 The portable model and wire codec can be built separately. Linux
 loopback tests use native UDP to exchange authenticated TLS 1.3 CRYPTO
 fragments out of order, negotiate `h3` and carry 1-RTT STREAM data.
-This is a test driver, not a feature claim for HTTP/3. RFC packet vectors
+Authenticated 1-RTT ACKs in both directions update the RTT estimate and
+clear the probe deadline for the acknowledged sends. This is a test driver,
+not a feature claim for HTTP/3. RFC packet vectors
 also exercise packet protection byte for byte.
 
 ## Quick start

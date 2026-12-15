@@ -28,6 +28,10 @@ use transport_lattice::{
     platform::{UdpBind, UdpSocket},
 };
 
+#[path = "native_handshake/acks.rs"]
+mod acks;
+use acks::acknowledge_short;
+
 const ORIGINAL_DCID: &[u8] = b"initial0";
 const CLIENT_CID: &[u8] = b"client00";
 const SERVER_CID: &[u8] = b"server00";
@@ -182,6 +186,12 @@ async fn flight(
     progressed
 }
 
+struct ShortRound {
+    sent: quic_lattice_model::SentPackets,
+    received: AckHistory<8>,
+    epoch: Instant,
+}
+
 async fn send_short(
     from: &Peer<'_>,
     to: &Peer<'_>,
@@ -190,8 +200,8 @@ async fn send_short(
     message: &[u8; 4],
     send: &mut ConnectionSend,
     reverse: &mut ConnectionSend,
-) {
-    use quic_lattice_model::ConnectionReceive;
+) -> ShortRound {
+    use quic_lattice_model::{AckAdmission, ConnectionReceive, SentPacket, SentPackets};
     use quic_lattice_platform::packet::{
         OpenShortPacketError, ShortHeader, open_v1_short, seal_v1_short_in_place,
     };
@@ -213,6 +223,11 @@ async fn send_short(
             VarInt::new(4).unwrap(),
         )
         .unwrap();
+    let mut round = ShortRound {
+        sent: SentPackets::new(3),
+        received: AckHistory::new(),
+        epoch: Instant::now(),
+    };
     // Charge stream zero's whole final offset even though only its tail arrived.
     // The second stream must still make progress while zero is missing its start.
     let mut largest = None;
@@ -271,8 +286,13 @@ async fn send_short(
             &RustlsPacketSealer(&from.application.as_ref().unwrap().local),
         )
         .unwrap();
+        let sent_at = round.epoch.elapsed();
         tx.send_to(&packet[..len], rx.local_addr().unwrap())
             .await
+            .unwrap();
+        round
+            .sent
+            .record_ack_eliciting_send(SentPacket { number, sent_at })
             .unwrap();
         assert_eq!(outgoing.commit(), [4, 4, 0][i]);
         let remote = RustlsPacketOpener(&to.application.as_ref().unwrap().remote);
@@ -351,11 +371,13 @@ async fn send_short(
             assert!(connection.stream(other).unwrap().is_finished());
             assert_eq!(connection.used().get(), 8);
         }
+        assert_eq!(round.received.record(opened.number()), AckAdmission::New);
         largest = Some(opened.number());
     }
     assert_eq!(connection.stream(sid).unwrap().front(), message);
     assert!(connection.consume(sid, message.len()));
     assert!(connection.stream(sid).unwrap().is_finished());
+    round
 }
 
 #[test]
@@ -469,7 +491,7 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                         ss.reserve(StreamId::new(0).unwrap(), VarInt::ZERO, 1),
                         Err(ConnectionSendError::StreamCredit)
                     ));
-                    send_short(
+                    let client_round = send_short(
                         &client,
                         &server,
                         &client_socket,
@@ -481,7 +503,7 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                     .await;
                     assert_eq!(ss.limit().get(), 8);
                     assert_eq!(ss.used(), VarInt::ZERO);
-                    send_short(
+                    let server_round = send_short(
                         &server,
                         &client,
                         &server_socket,
@@ -492,6 +514,22 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                     )
                     .await;
                     assert_eq!(ss.used().get(), 8);
+                    acknowledge_short(
+                        &client,
+                        &server,
+                        &client_socket,
+                        &server_socket,
+                        client_round,
+                    )
+                    .await;
+                    acknowledge_short(
+                        &server,
+                        &client,
+                        &server_socket,
+                        &client_socket,
+                        server_round,
+                    )
+                    .await;
                     break;
                 }
                 assert!(client_progress || server_progress);
