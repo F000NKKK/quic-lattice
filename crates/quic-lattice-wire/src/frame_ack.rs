@@ -91,8 +91,9 @@ impl<'a> AckFrameRef<'a> {
     }
 
     /// Visits the validated inclusive ranges in descending packet-number order.
+    /// Cloning the cursor keeps its position and borrows the same bytes.
     /// No memory is allocated for the ranges.
-    pub fn ranges(self) -> impl ExactSizeIterator<Item = AckRange> + 'a {
+    pub fn ranges(self) -> impl ExactSizeIterator<Item = AckRange> + Clone + 'a {
         AckRanges {
             next: Some(self.first),
             encoded: self.additional,
@@ -111,6 +112,7 @@ fn additional_range(previous: AckRange, bytes: &[u8]) -> Result<(AckRange, &[u8]
     Ok((from_length(largest, length)?, rest))
 }
 
+#[derive(Clone)]
 struct AckRanges<'a> {
     next: Option<AckRange>,
     encoded: &'a [u8],
@@ -151,6 +153,43 @@ mod tests {
 
     fn n(value: u64) -> VarInt {
         VarInt::new(value).unwrap()
+    }
+
+    #[test]
+    fn applies_two_ranges_to_the_journal_directly_from_packet_bytes() {
+        use std::time::Duration;
+
+        use quic_lattice_model::{PacketNumber, SentPacket, SentPackets};
+
+        let bytes = [2, 8, 0, 1, 1, 2, 1, 1];
+        let (FrameRef::Ack(ack), rest) = FrameRef::parse(&bytes).unwrap() else {
+            panic!("expected ACK")
+        };
+        let mut sent = SentPackets::new(9);
+        for value in 0..=8 {
+            sent.record_send(
+                SentPacket {
+                    number: PacketNumber::new(value).unwrap(),
+                    sent_at: Duration::from_nanos(value),
+                },
+                true,
+            )
+            .unwrap();
+        }
+        let mut expected = [2, 3, 7, 8].into_iter();
+        sent.apply_validated_ack_iter(ack.ranges(), |packet| {
+            assert_eq!(Some(packet.number.get()), expected.next());
+        })
+        .unwrap();
+        assert_eq!(expected.next(), None);
+        assert!(
+            sent.outstanding()
+                .map(|p| p.number.get())
+                .eq([0, 1, 4, 5, 6])
+        );
+        assert_eq!(FrameRef::parse(rest), Ok((FrameRef::Ping, &[][..])));
+        sent.apply_validated_ack_iter(ack.ranges(), |_| panic!("duplicate ACK"))
+            .unwrap();
     }
 
     #[test]

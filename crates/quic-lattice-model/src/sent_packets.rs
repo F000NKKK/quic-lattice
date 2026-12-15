@@ -31,12 +31,20 @@ pub enum ApplyAckError {
     BeyondLastSend,
 }
 
+#[derive(Debug)]
+struct Outstanding {
+    packet: SentPacket,
+    // Temporary selection bit for reconciling descending ACK ranges with
+    // ascending notifications, without another allocation or a reversed copy.
+    acked: bool,
+}
+
 /// A caller-sized journal. Keep one per Initial, Handshake and Application
 /// Data packet number space. This stores metadata only, never packet bytes.
 #[derive(Debug)]
 pub struct SentPackets {
     capacity: usize,
-    outstanding: Vec<SentPacket>,
+    outstanding: Vec<Outstanding>,
     last_sent: Option<SentPacket>,
     largest_acked: Option<PacketNumber>,
 }
@@ -55,7 +63,7 @@ impl SentPackets {
 
     /// Retained in-flight packets in increasing packet-number order.
     pub fn outstanding(&self) -> impl ExactSizeIterator<Item = &SentPacket> + '_ {
-        self.outstanding.iter()
+        self.outstanding.iter().map(|entry| &entry.packet)
     }
 
     /// Highest validated acknowledgment applied in this number space.
@@ -85,7 +93,10 @@ impl SentPackets {
             if !self.can_record_in_flight() {
                 return Err(RecordSendError::Full);
             }
-            self.outstanding.push(packet);
+            self.outstanding.push(Outstanding {
+                packet,
+                acked: false,
+            });
         }
         self.last_sent = Some(packet);
         Ok(())
@@ -101,31 +112,54 @@ impl SentPackets {
     pub fn apply_validated_ack(
         &mut self,
         ranges: &[AckRange],
+        on_acked: impl FnMut(SentPacket),
+    ) -> Result<(), ApplyAckError> {
+        self.apply_validated_ack_iter(ranges.iter().copied(), on_acked)
+    }
+
+    /// Applies a borrowed cursor over authenticated, validated ACK ranges
+    /// in descending order. See [Self::apply_validated_ack] for the driver's
+    /// preconditions and callback order.
+    ///
+    /// The cursor and its clone must yield the same remaining range sequence.
+    /// The first pass checks the full range shape before changing any state.
+    /// The second pass merges the ranges and the journal in descending order,
+    /// without buffering ranges. Notifications remain in ascending order.
+    pub fn apply_validated_ack_iter(
+        &mut self,
+        ranges: impl Iterator<Item = AckRange> + Clone,
         mut on_acked: impl FnMut(SentPacket),
     ) -> Result<(), ApplyAckError> {
-        let first = ranges.first().ok_or(ApplyAckError::InvalidRanges)?;
-        if ranges.iter().any(|r| r.smallest > r.largest)
-            || ranges.windows(2).any(|p| p[0].smallest <= p[1].largest)
-        {
+        let mut validation = ranges.clone();
+        let first = validation.next().ok_or(ApplyAckError::InvalidRanges)?;
+        if first.smallest > first.largest {
             return Err(ApplyAckError::InvalidRanges);
+        }
+        let mut previous_smallest = first.smallest;
+        for range in validation {
+            if range.smallest > range.largest || previous_smallest <= range.largest {
+                return Err(ApplyAckError::InvalidRanges);
+            }
+            previous_smallest = range.smallest;
         }
         let highest = PacketNumber::new(first.largest)
             .filter(|number| self.last_sent.is_some_and(|sent| *number <= sent.number))
             .ok_or(ApplyAckError::BeyondLastSend)?;
         self.largest_acked = self.largest_acked.max(Some(highest));
 
-        // Walk from the oldest range as retained sends are in ascending order.
-        let mut ranges = ranges.iter().rev().peekable();
-        self.outstanding.retain(|packet| {
-            let number = packet.number.get();
-            while ranges.peek().is_some_and(|range| range.largest < number) {
+        let mut ranges = ranges.peekable();
+        for entry in self.outstanding.iter_mut().rev() {
+            let number = entry.packet.number.get();
+            while ranges.peek().is_some_and(|range| range.smallest > number) {
                 ranges.next();
             }
-            let acked = ranges.peek().is_some_and(|range| range.smallest <= number);
-            if acked {
-                on_acked(*packet);
+            entry.acked = ranges.peek().is_some_and(|range| number <= range.largest);
+        }
+        self.outstanding.retain(|entry| {
+            if entry.acked {
+                on_acked(entry.packet);
             }
-            !acked
+            !entry.acked
         });
         Ok(())
     }
@@ -142,14 +176,15 @@ impl SentPackets {
         mut on_lost: impl FnMut(SentPacket, LossAssessment),
     ) -> Option<Duration> {
         let mut next_deadline: Option<Duration> = None;
-        self.outstanding.retain(|packet| {
+        self.outstanding.retain(|entry| {
+            let packet = entry.packet;
             match thresholds.assess(
                 packet.number,
                 self.largest_acked,
                 now.saturating_sub(packet.sent_at),
             ) {
                 cause @ (LossAssessment::PacketThreshold | LossAssessment::TimeThreshold) => {
-                    on_lost(*packet, cause);
+                    on_lost(packet, cause);
                     false
                 }
                 LossAssessment::Awaiting { retry_in } => {

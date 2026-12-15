@@ -41,8 +41,10 @@ The driver owns ACK eligibility evidence, path selection, clocks and scheduling.
 A separate bounded send journal per number space retains in-flight metadata,
 applies verified ACK ranges before loss assessment, and returns the earliest
 loss deadline in the driver's monotonic epoch. Backpressure never evicts an
-outstanding packet. The driver validates skipped numbers and owns frame replay. A pure recovery
-timer selector prefers pending time-threshold loss detection to PTO and computes
+outstanding packet. The ACK range cursor borrows wire bytes and passes directly
+to the journal; range order is checked before mutation, with no intermediate
+collection. The driver still validates skipped numbers and owns frame replay.
+A pure recovery timer selector prefers pending time-threshold loss detection to PTO and computes
 probe deadlines with shared backoff. It excludes Application Data PTO before
 handshake confirmation and does not arm a blocked server's PTO. The driver owns
 key transitions, idle timeout, backoff resets, and the actual probe send.
