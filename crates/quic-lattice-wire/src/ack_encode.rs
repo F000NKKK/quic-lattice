@@ -52,6 +52,55 @@ pub fn ack_encoded_len(
     Ok(bytes)
 }
 
+/// A validated ACK/ACK_ECN layout borrowing the original ranges.
+#[derive(Clone, Copy, Debug)]
+pub struct AckFrameEncoder<'a> {
+    ranges: &'a [AckRange],
+    delay: VarInt,
+    ecn: Option<AckEcn>,
+    length: usize,
+}
+
+impl<'a> AckFrameEncoder<'a> {
+    /// Validates frame structure and computes its size once.
+    pub fn new(
+        ranges: &'a [AckRange],
+        delay: VarInt,
+        ecn: Option<AckEcn>,
+    ) -> Result<Self, AckEncodeError> {
+        Ok(Self {
+            ranges,
+            delay,
+            ecn,
+            length: ack_encoded_len(ranges, delay, ecn)?,
+        })
+    }
+
+    /// Byte count before packet overhead.
+    pub const fn encoded_len(&self) -> usize {
+        self.length
+    }
+
+    /// Writes without sizing the frame a second time. Returns the unused suffix.
+    pub fn write<'output>(
+        &self,
+        output: &'output mut [u8],
+    ) -> Result<&'output mut [u8], AckEncodeError> {
+        let (frame, remaining) = output
+            .split_at_mut_checked(self.length)
+            .ok_or(AckEncodeError::BufferTooSmall)?;
+        let mut written = 0;
+        visit(self.ranges, self.delay, self.ecn, |value| {
+            value
+                .encode(&mut frame[written..])
+                .map_err(|_| AckEncodeError::BufferTooSmall)?;
+            written += value.minimum_width().bytes();
+            Ok(())
+        })?;
+        Ok(remaining)
+    }
+}
+
 /// Encodes a complete ACK or ACK_ECN into caller-owned storage without
 /// allocating. Returns the unwritten suffix. An error leaves output unchanged.
 ///
@@ -63,21 +112,7 @@ pub fn encode_ack<'a>(
     ecn: Option<AckEcn>,
     output: &'a mut [u8],
 ) -> Result<&'a mut [u8], AckEncodeError> {
-    let length = ack_encoded_len(ranges, delay, ecn)?;
-    let (frame, remaining) = output
-        .split_at_mut_checked(length)
-        .ok_or(AckEncodeError::BufferTooSmall)?;
-    let mut written = 0;
-    // The preflight validates the very same iterator of fields and reserves
-    // all bytes. No request can cause a partial write in the second pass.
-    visit(ranges, delay, ecn, |value| {
-        value
-            .encode(&mut frame[written..])
-            .map_err(|_| AckEncodeError::BufferTooSmall)?;
-        written += value.minimum_width().bytes();
-        Ok(())
-    })?;
-    Ok(remaining)
+    AckFrameEncoder::new(ranges, delay, ecn)?.write(output)
 }
 
 fn number(value: u64) -> Result<VarInt, AckEncodeError> {

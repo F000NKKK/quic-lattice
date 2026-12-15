@@ -80,7 +80,7 @@ impl ProbeFlight {
     }
 }
 
-/// A preflighted ACK-eliciting send holding the journal until UDP accepts it.
+/// A preflighted send holding the journal until UDP accepts it.
 ///
 /// Dropping without committing leaves both the flight and send history unchanged.
 #[must_use = "commit only after the datagram has been accepted"]
@@ -88,13 +88,18 @@ pub struct SentPacketReservation<'a> {
     journal: &'a mut SentPackets,
     packet: SentPacket,
     gap: Option<AckRange>,
+    ack_eliciting: bool,
 }
 
 impl SentPacketReservation<'_> {
     /// Records a successfully sent packet. No new check or allocation is needed.
     pub fn commit(self) {
-        self.journal
-            .finish_record(self.packet, self.gap, true, true);
+        self.journal.finish_record(
+            self.packet,
+            self.gap,
+            self.ack_eliciting,
+            self.ack_eliciting,
+        );
     }
 }
 
@@ -149,11 +154,31 @@ impl SentPackets {
         &mut self,
         packet: SentPacket,
     ) -> Result<SentPacketReservation<'_>, RecordSendError> {
-        let gap = self.prepare_record(packet, true)?;
+        self.reserve(packet, true)
+    }
+
+    /// Reserves an ACK-only send with no PADDING or ACK-eliciting frames.
+    ///
+    /// Reports that this number was actually sent but occupies no in-flight
+    /// slot and creates no probe obligation, even when the journal is full.
+    pub fn reserve_ack_only_send(
+        &mut self,
+        packet: SentPacket,
+    ) -> Result<SentPacketReservation<'_>, RecordSendError> {
+        self.reserve(packet, false)
+    }
+
+    fn reserve(
+        &mut self,
+        packet: SentPacket,
+        ack_eliciting: bool,
+    ) -> Result<SentPacketReservation<'_>, RecordSendError> {
+        let gap = self.prepare_record(packet, ack_eliciting)?;
         Ok(SentPacketReservation {
             journal: self,
             packet,
             gap,
+            ack_eliciting,
         })
     }
 

@@ -2,14 +2,14 @@ use std::time::{Duration, Instant};
 
 use quic_lattice_model::{
     AckDelayPolicy, AckEvent, AckHistory, ConnectionReceive, ConnectionSend, InitialCredit,
-    PacketNumber, PacketNumberWidth, PacketNumbers, PathRecovery, RttEstimator, SentPackets,
-    StreamId, VarInt,
+    PacketNumberWidth, PacketNumbers, PathRecovery, RttEstimator, SentPackets, StreamId, VarInt,
 };
 use quic_lattice_platform::packet::{
     ReceiveShortPacketError, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer,
-    ShortHeader, StreamChunk, receive_v1_short, seal_tracked_stream_v1_short,
+    ShortHeader, StreamChunk, receive_v1_short, seal_tracked_ack_v1_short,
+    seal_tracked_stream_v1_short,
 };
-use quic_lattice_wire::FrameRef;
+use quic_lattice_wire::{AckFrameEncoder, FrameRef};
 use transport_lattice::platform::UdpSocket;
 
 use super::Peer;
@@ -213,17 +213,46 @@ pub(super) async fn exchange(
 
     // The reverse direction sends a real encrypted ACK for both accepted
     // packets. The abandoned reservation never made it into either history.
-    let mut ack_buffer = [0; 128];
-    let ack = super::acks::exchange_ack(
-        client,
-        server,
-        (tx, rx),
-        &history,
-        PacketNumber::new(0).unwrap(),
-        None,
-        &mut ack_buffer,
+    let mut ack_numbers = PacketNumbers::new();
+    let mut ack_history = SentPackets::with_exact_history(0, 1);
+    let server_seal = RustlsPacketSealer(&server.application.as_ref().unwrap().local);
+    let client_open = RustlsPacketOpener(&client.application.as_ref().unwrap().remote);
+    let ack_header = ShortHeader::new(client.source, PacketNumberWidth::One, false, false).unwrap();
+    let frame = AckFrameEncoder::new(history.ranges(), VarInt::ZERO, None).unwrap();
+    let packet = seal_tracked_ack_v1_short(
+        &ack_header,
+        &frame,
+        (&mut ack_numbers, &mut ack_history),
+        epoch.elapsed(),
+        &mut out,
+        &server_seal,
     )
-    .await;
+    .unwrap();
+    assert_eq!(packet.number().get(), 0);
+    rx.send_to(packet.as_bytes(), tx.local_addr().unwrap())
+        .await
+        .unwrap();
+    packet.commit();
+    assert_eq!(ack_history.outstanding().len(), 0);
+    assert_eq!(ack_history.last_ack_eliciting_send(), None);
+    let received = tx.recv_from(&mut datagram).await.unwrap();
+    assert_eq!(received.peer, rx.local_addr().unwrap());
+    assert!(!received.truncated);
+    let mut ack_reception = AckHistory::<4>::new();
+    let ReceivedShortPacket::New(plain) = receive_v1_short(
+        &mut datagram[..received.len],
+        client.source,
+        &mut ack_reception,
+        false,
+        &client_open,
+    )
+    .unwrap() else {
+        panic!("expected reverse ACK packet")
+    };
+    let (FrameRef::Ack(ack), rest) = FrameRef::parse(plain.payload()).unwrap() else {
+        panic!("expected reverse ACK frame");
+    };
+    assert!(rest.is_empty());
     let now = epoch.elapsed();
     let mut recovery = PathRecovery::new(RttEstimator::default(), Duration::from_millis(1));
     let event = AckEvent {

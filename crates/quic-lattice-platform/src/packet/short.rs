@@ -2,7 +2,10 @@ use core::fmt;
 use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWidth};
 use quic_lattice_wire::{HeaderError, ShortHeaderRef, V1_MAX_CONNECTION_ID_LEN};
 
+mod ack;
 mod stream;
+
+pub use ack::{AckPacketError, TrackedAck, seal_tracked_ack_v1_short};
 
 pub use stream::{
     SealedStream, StreamChunk, StreamPacketError, TrackedStream, seal_stream_v1_short,

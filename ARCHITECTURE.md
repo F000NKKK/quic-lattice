@@ -28,6 +28,11 @@ STREAM credit reservation until the driver commits confirmed UDP admission.
 The driver still owns sent-number validation, packet scheduling, retransmission
 bytes, stream lifecycle and congestion control.
 
+The ACK-only writer borrows validated ranges and encodes them into the final
+datagram buffer. It records a number only after UDP accepts the send, without
+occupying a flight slot or arming PTO. It refuses to add PADDING to meet an
+unusual protection sample size, because PADDING belongs to bytes in flight.
+
 ## Ownership and effects
 
 On send, the caller owns the packet buffer. STREAM encoding validates the

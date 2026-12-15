@@ -52,6 +52,9 @@ admits authenticated incoming packet numbers only once. The native
 platform test exercises a cancelled draft, a duplicate datagram and an
 empty FIN. RFC packet vectors also exercise packet protection byte for byte.
 
+The same native test seals the reverse ACK straight into the datagram and
+records the accepted send without creating a packet in flight.
+
 ## Quick start
 
 Pin the Git revision in application manifests. No TLS feature is needed
