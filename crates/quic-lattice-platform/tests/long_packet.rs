@@ -288,3 +288,51 @@ fn admits_the_next_coalesced_packet_in_its_original_storage() {
     assert_eq!(plain.number().get(), 1);
     assert_eq!(received.ranges().len(), 1);
 }
+
+#[test]
+fn routes_a_coalesced_long_packet_to_the_matching_destination_only() {
+    use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth};
+    use quic_lattice_platform::packet::{
+        ReceivedLongPacket, RustlsPacketSealer, V1LongPacketMut, seal_v1_long,
+    };
+    use quic_lattice_wire::V1LongPrefix;
+
+    let sender = keys_for(Side::Server);
+    let receiver = keys_for(Side::Client);
+    let seal = RustlsPacketSealer(&sender.local);
+    let opener = RustlsPacketOpener(&receiver.remote);
+    let mut buffer = [0; 320];
+    let write = |destination, number, output: &mut [u8]| {
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, destination, b"peer", &[]).unwrap();
+        seal_v1_long(
+            &prefix,
+            PacketNumber::new(number).unwrap(),
+            PacketNumberWidth::Two,
+            &[0; 12],
+            output,
+            &seal,
+        )
+        .unwrap()
+    };
+    let other_len = write(b"other", 1, &mut buffer);
+    let local_len = write(b"local", 4, &mut buffer[other_len..]);
+    let original = buffer;
+    let tail_addr = buffer.as_ptr().wrapping_add(other_len);
+    let (other, tail) =
+        V1LongPacketMut::split_for_destination(&mut buffer[..other_len + local_len], b"local")
+            .unwrap();
+    assert!(other.is_none());
+    assert_eq!(tail.as_ptr(), tail_addr);
+    assert_eq!(tail, &original[other_len..other_len + local_len]);
+    let (local, tail) = V1LongPacketMut::split_for_destination(tail, b"local").unwrap();
+    assert!(tail.is_empty());
+    let mut history = AckHistory::<4>::new();
+    let ReceivedLongPacket::New(plain) = local.unwrap().receive(&mut history, &opener).unwrap()
+    else {
+        panic!("matching packet should be fresh");
+    };
+    assert_eq!(plain.number().get(), 4);
+    assert_eq!(history.ranges()[0].smallest, 4);
+    assert_eq!(history.ranges()[0].largest, 4);
+    assert_eq!(&buffer[..other_len], &original[..other_len]);
+}

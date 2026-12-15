@@ -44,8 +44,10 @@ The owned short receive path consumes a narrowed Materia datagram, verifies it i
 The long-packet receive boundary can split a structurally valid packet from
 the rest of a coalesced datagram before selecting keys and checking its tag.
 Rejecting a bounded packet does not discard or mutate the borrowed suffix.
-A structural failure gives no usable boundary. The caller still enforces
-the connection ID, path and packet space for each packet.
+A structural failure gives no usable boundary. The optional destination
+check runs before key selection and skips mismatched packets without
+mutating their bytes. The driver selects the expected destination and
+continues to enforce path, packet space and tag verification.
 
 ## Ownership and effects
 

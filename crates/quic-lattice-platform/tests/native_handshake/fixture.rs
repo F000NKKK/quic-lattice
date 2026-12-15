@@ -3,7 +3,7 @@
 use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, VarInt};
 use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
-    receive_v1_long, seal_v1_long,
+    V1LongPacketMut, seal_v1_long,
 };
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -219,12 +219,24 @@ pub(super) async fn flight(
             let meta = rx.recv_from(&mut buffer).await.unwrap();
             assert_eq!(meta.peer, tx.local_addr().unwrap());
             assert!(!meta.truncated);
-            let (ReceivedLongPacket::New(packet), tail) = receive_v1_long(
-                &mut buffer[..meta.len],
-                &mut receiving.history,
-                &RustlsPacketOpener(receiving_keys),
-            )
-            .unwrap() else {
+            // The fixture knows the original Initial route until the
+            // client's destination switches to the server's chosen ID.
+            let expected = if kind == V1PacketKind::Initial
+                && from.source == CLIENT_CID
+                && from.destination == ORIGINAL_DCID
+            {
+                ORIGINAL_DCID
+            } else {
+                to.source
+            };
+            let (packet, tail) =
+                V1LongPacketMut::split_for_destination(&mut buffer[..meta.len], expected).unwrap();
+            let packet = packet.expect("datagram for the selected connection");
+            assert_eq!(packet.kind(), kind);
+            let ReceivedLongPacket::New(packet) = packet
+                .receive(&mut receiving.history, &RustlsPacketOpener(receiving_keys))
+                .unwrap()
+            else {
                 panic!("unexpected duplicate")
             };
             assert!(tail.is_empty());

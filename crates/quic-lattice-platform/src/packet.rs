@@ -119,7 +119,29 @@ impl<'a> V1LongPacketMut<'a> {
     /// No bytes are authenticated here. Retry and short headers use other paths.
     /// After a structural error no trustworthy packet boundary is available.
     pub fn split(datagram: &'a mut [u8]) -> Result<(Self, &'a mut [u8]), V1PacketError> {
+        let (packet, remaining, _) = Self::split_routed(datagram, None)?;
+        Ok((packet, remaining))
+    }
+
+    /// Splits one length-bounded packet and checks its cleartext destination ID.
+    /// Use the same selected destination for every packet of a coalesced
+    /// datagram. On mismatch no packet is delivered to the key or ACK stage,
+    /// but the original, untouched suffix remains available.
+    /// A matching ID is a routing hint, not authentication.
+    pub fn split_for_destination(
+        datagram: &'a mut [u8],
+        expected: &[u8],
+    ) -> Result<(Option<Self>, &'a mut [u8]), V1PacketError> {
+        let (packet, remaining, matched) = Self::split_routed(datagram, Some(expected))?;
+        Ok((matched.then_some(packet), remaining))
+    }
+
+    fn split_routed(
+        datagram: &'a mut [u8],
+        expected: Option<&[u8]>,
+    ) -> Result<(Self, &'a mut [u8], bool), V1PacketError> {
         let (prefix, _) = V1PacketRef::parse(datagram)?;
+        let matched = expected.is_none_or(|id| id == prefix.destination_id());
         let (offset, kind, length) = (
             prefix.protected_offset(),
             prefix.kind(),
@@ -133,6 +155,7 @@ impl<'a> V1LongPacketMut<'a> {
                 kind,
             },
             remaining,
+            matched,
         ))
     }
 
