@@ -249,3 +249,42 @@ fn sender_accepts_each_packet_number_width_across_ciphertext_lengths() {
         largest = Some(n);
     }
 }
+
+#[test]
+fn admits_the_next_coalesced_packet_in_its_original_storage() {
+    use quic_lattice_model::AckHistory;
+    use quic_lattice_platform::packet::{ReceivedLongPacket, V1LongPacketMut};
+
+    let mut storage = [0; 320];
+    let (datagram, _) = storage.split_at_mut(300);
+    let first_len = seal_server_initial(datagram);
+    let second_len = seal_server_initial(&mut datagram[first_len..]);
+    let reference = server_initial();
+    let (packet, remaining) =
+        V1LongPacketMut::split(&mut datagram[..first_len + second_len]).unwrap();
+    assert_eq!(packet.kind(), V1PacketKind::Initial);
+    let mut received = AckHistory::<4>::new();
+    let sender = keys_for(Side::Server);
+    // In this fixture, the receiving side attempts the first packet with
+    // the opposite direction's keys. It must not consume the next packet.
+    assert!(matches!(
+        packet.receive(&mut received, &RustlsPacketOpener(&sender.remote)),
+        Err(OpenLongPacketError::Protection(_))
+    ));
+    assert!(received.ranges().is_empty());
+    assert_eq!(remaining, reference);
+    let (view, _) = quic_lattice_wire::V1PacketRef::parse(remaining).unwrap();
+    let address = remaining.as_ptr().wrapping_add(view.protected_offset() + 2);
+    let (packet, tail) = V1LongPacketMut::split(remaining).unwrap();
+    let receiver = keys_for(Side::Client);
+    let ReceivedLongPacket::New(plain) = packet
+        .receive(&mut received, &RustlsPacketOpener(&receiver.remote))
+        .unwrap()
+    else {
+        panic!("expected the untouched second packet")
+    };
+    assert!(tail.is_empty());
+    assert_eq!(plain.payload().as_ptr(), address);
+    assert_eq!(plain.number().get(), 1);
+    assert_eq!(received.ranges().len(), 1);
+}

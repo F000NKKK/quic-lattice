@@ -33,6 +33,6 @@ jobs:
         with:
           toolchain: "1.100"
       - name: Exercise stream datagram admission on native UDP
-        run: cargo test -p quic-lattice-platform --features tls-rustls-ring --test native_handshake
+        run: cargo test -p quic-lattice-platform --features tls-rustls-ring --test native_handshake --test long_packet
       - name: Run the authenticated native DoH/3 fixture
         run: cargo test --locked --manifest-path integration/http3-loopback/Cargo.toml --test doh3

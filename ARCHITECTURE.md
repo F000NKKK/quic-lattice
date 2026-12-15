@@ -41,6 +41,12 @@ unusual protection sample size, because PADDING belongs to bytes in flight.
 
 The owned short receive path consumes a narrowed Materia datagram, verifies it in place, and returns a narrower plaintext range of the same owner. Rejected, duplicate and too-old datagrams release their storage without delivering frames. Callers must bound the visible bytes to the actual nontruncated datagram; UDP routing and stream reassembly remain separate.
 
+The long-packet receive boundary can split a structurally valid packet from
+the rest of a coalesced datagram before selecting keys and checking its tag.
+Rejecting a bounded packet does not discard or mutate the borrowed suffix.
+A structural failure gives no usable boundary. The caller still enforces
+the connection ID, path and packet space for each packet.
+
 ## Ownership and effects
 
 On send, the caller owns the packet buffer. STREAM encoding validates the

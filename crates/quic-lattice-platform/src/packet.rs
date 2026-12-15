@@ -106,39 +106,98 @@ impl<E: fmt::Display> fmt::Display for OpenLongPacketError<E> {
 
 impl<E: std::error::Error + 'static> std::error::Error for OpenLongPacketError<E> {}
 
+/// The first structurally bounded v1 long packet in an exclusive datagram.
+#[derive(Debug)]
+pub struct V1LongPacketMut<'a> {
+    packet: &'a mut [u8],
+    offset: usize,
+    kind: V1PacketKind,
+}
+
+impl<'a> V1LongPacketMut<'a> {
+    /// Splits the first packet from its untouched suffix without copying either.
+    /// No bytes are authenticated here. Retry and short headers use other paths.
+    /// After a structural error no trustworthy packet boundary is available.
+    pub fn split(datagram: &'a mut [u8]) -> Result<(Self, &'a mut [u8]), V1PacketError> {
+        let (prefix, _) = V1PacketRef::parse(datagram)?;
+        let (offset, kind, length) = (
+            prefix.protected_offset(),
+            prefix.kind(),
+            prefix.wire().len(),
+        );
+        let (packet, remaining) = datagram.split_at_mut(length);
+        Ok((
+            Self {
+                packet,
+                offset,
+                kind,
+            },
+            remaining,
+        ))
+    }
+
+    /// The unprotected packet kind for selecting the receive keys and space.
+    pub const fn kind(&self) -> V1PacketKind {
+        self.kind
+    }
+
+    /// Verifies and opens only this packet in place. A failure may mutate its
+    /// bytes, but the separately returned suffix cannot be touched.
+    pub fn open<P: LongPacketProtection>(
+        self,
+        largest_verified: Option<PacketNumber>,
+        protection: &P,
+    ) -> Result<OpenedLongPacket<'a>, OpenLongPacketError<P::Error>> {
+        let OpenedPayload {
+            number,
+            header,
+            payload,
+        } = open_protected(self.packet, self.offset, largest_verified, protection)?;
+        if header[0] & 0x0c != 0 {
+            return Err(OpenLongPacketError::ReservedBits);
+        }
+        Ok(OpenedLongPacket {
+            kind: self.kind,
+            number,
+            header,
+            payload,
+        })
+    }
+
+    /// Opens and admits this packet in the caller's selected number space.
+    /// Failed protection cannot change that history; Initial keys do not
+    /// authenticate the peer's identity.
+    pub fn receive<P: LongPacketProtection, const N: usize>(
+        self,
+        history: &mut AckHistory<N>,
+        protection: &P,
+    ) -> Result<ReceivedLongPacket<'a>, OpenLongPacketError<P::Error>> {
+        let largest_verified = history
+            .ranges()
+            .first()
+            .and_then(|range| PacketNumber::new(range.largest));
+        let packet = self.open(largest_verified, protection)?;
+        Ok(match history.record(packet.number()) {
+            AckAdmission::New => ReceivedLongPacket::New(packet),
+            AckAdmission::Duplicate => ReceivedLongPacket::Duplicate,
+            AckAdmission::TooOld => ReceivedLongPacket::TooOld,
+        })
+    }
+}
+
 /// Removes header protection, reconstructs the packet number and verifies
 /// the AEAD tag before returning plaintext and the untouched datagram suffix.
-///
 /// Pass keys and the largest verified number from the same packet space.
 /// This does not update ACK state or authenticate the peer's identity.
-/// On a cryptographic error discard the first packet's mutated bytes.
+/// To retain the suffix even on protection errors, use [`V1LongPacketMut::split`].
 pub fn open_v1_long<'a, P: LongPacketProtection>(
     datagram: &'a mut [u8],
     largest_verified: Option<PacketNumber>,
     protection: &P,
 ) -> Result<(OpenedLongPacket<'a>, &'a mut [u8]), OpenLongPacketError<P::Error>> {
-    let (packet, _) = V1PacketRef::parse(datagram).map_err(OpenLongPacketError::Header)?;
-    let offset = packet.protected_offset();
-    let kind = packet.kind();
-    let length = packet.wire().len();
-    let (packet, remaining) = datagram.split_at_mut(length);
-    let OpenedPayload {
-        number,
-        header,
-        payload,
-    } = open_protected(packet, offset, largest_verified, protection)?;
-    if header[0] & 0x0c != 0 {
-        return Err(OpenLongPacketError::ReservedBits);
-    }
-    Ok((
-        OpenedLongPacket {
-            kind,
-            number,
-            header,
-            payload,
-        },
-        remaining,
-    ))
+    let (packet, remaining) =
+        V1LongPacketMut::split(datagram).map_err(OpenLongPacketError::Header)?;
+    Ok((packet.open(largest_verified, protection)?, remaining))
 }
 
 struct OpenedPayload<'a> {
@@ -210,17 +269,9 @@ pub fn receive_v1_long<'a, P: LongPacketProtection, const N: usize>(
     history: &mut AckHistory<N>,
     protection: &P,
 ) -> Result<(ReceivedLongPacket<'a>, &'a mut [u8]), OpenLongPacketError<P::Error>> {
-    let largest_verified = history
-        .ranges()
-        .first()
-        .and_then(|range| PacketNumber::new(range.largest));
-    let (packet, remaining) = open_v1_long(datagram, largest_verified, protection)?;
-    let admitted = match history.record(packet.number()) {
-        AckAdmission::New => ReceivedLongPacket::New(packet),
-        AckAdmission::Duplicate => ReceivedLongPacket::Duplicate,
-        AckAdmission::TooOld => ReceivedLongPacket::TooOld,
-    };
-    Ok((admitted, remaining))
+    let (packet, remaining) =
+        V1LongPacketMut::split(datagram).map_err(OpenLongPacketError::Header)?;
+    Ok((packet.receive(history, protection)?, remaining))
 }
 
 /// Adapter for remote-direction keys supplied by TLS Lattice.
