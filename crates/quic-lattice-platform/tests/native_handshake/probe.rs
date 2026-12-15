@@ -3,7 +3,7 @@ use std::future::Future;
 use super::{AckHistory, Duration, Instant, PacketNumber, PacketNumberWidth, Peer, UdpSocket};
 use quic_lattice_model::{
     AckAdmission, AckDelayPolicy, AckEvent, PacketNumberSpace, PathRecovery, ProbePhase,
-    RecoveryAction, RecoveryTimers, RttEstimator, SentPacket, SentPackets, SpaceTimers,
+    RecoveryAction, RecoveryTimers, RttEstimator, SentPacket, SentPackets, SpaceTimers, VarInt,
 };
 use quic_lattice_platform::packet::{
     RustlsPacketOpener, RustlsPacketSealer, ShortHeader, open_v1_short, seal_v1_short_in_place,
@@ -83,7 +83,7 @@ pub(super) async fn expect_pto_probe<F: Future<Output = ()>>(
         receiver,
         (tx, rx),
         &history,
-        first,
+        (first, VarInt::ZERO),
         Some(previous),
         &mut input,
     )

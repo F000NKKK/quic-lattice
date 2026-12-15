@@ -55,6 +55,8 @@ empty FIN. RFC packet vectors also exercise packet protection byte for byte.
 The same native test seals the reverse ACK straight into the datagram and
 records the accepted send without creating a packet in flight.
 
+Native ACK tests also use peer-advertised ACK timing from the authenticated TLS extension. The parser borrows the extension bytes, applies RFC defaults, and rejects duplicate or out-of-range timing fields.
+
 ## Quick start
 
 Pin the Git revision in application manifests. No TLS feature is needed

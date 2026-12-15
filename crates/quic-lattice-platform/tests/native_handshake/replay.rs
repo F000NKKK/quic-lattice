@@ -74,7 +74,13 @@ pub(super) async fn restore_stream(
     let mut recovery = PathRecovery::new(RttEstimator::default(), Duration::from_millis(1));
     let mut input = [0; 128];
     let ack = exchange_ack(
-        client, server, sockets, &history, original, None, &mut input,
+        client,
+        server,
+        sockets,
+        &history,
+        (original, VarInt::ZERO),
+        None,
+        &mut input,
     )
     .await;
     let mut acked = [tail_number, ping1, ping2].into_iter();
@@ -129,7 +135,7 @@ pub(super) async fn restore_stream(
         server,
         sockets,
         &history,
-        tail_number,
+        (tail_number, VarInt::ZERO),
         Some(original),
         &mut input,
     )

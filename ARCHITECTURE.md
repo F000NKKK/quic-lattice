@@ -55,6 +55,8 @@ estimates. A separate per-path RTT estimator accepts eligible local ACK
 timestamps, caps peer delay only after handshake confirmation, and does not
 adjust the sample below the raw minimum. Variation uses the previous smoothed
 estimate ([RFC 9002 erratum 7539](https://www.rfc-editor.org/errata/eid7539)).
+The borrowed TLS transport-parameter projection validates ACK timing separately from other parameters. Each peer has its own exponent and maximum delay. Recovery ignores delay in Initial and Handshake, applies the negotiated cap to confirmed Application Data, and uses the same cap for its probe deadline.
+
 The driver owns ACK eligibility evidence, path selection, clocks and scheduling.
 A separate bounded send journal per number space retains in-flight metadata,
 applies verified ACK ranges before loss assessment, and returns the earliest

@@ -33,7 +33,7 @@ mod stream_packet;
 const CLIENT_PARAMS: &[u8] = b"\x0f\x08client00";
 // Connection ID parameters plus initial byte/stream opening credit.
 const SERVER_PARAMS: &[u8] =
-    b"\x00\x08initial0\x0f\x08server00\x04\x01\x08\x06\x01\x04\x08\x01\x02";
+    b"\x00\x08initial0\x0f\x08server00\x04\x01\x08\x06\x01\x04\x08\x01\x02\x0a\x01\x05\x0b\x01\x11";
 
 struct ShortRound {
     sent: quic_lattice_model::SentPackets,

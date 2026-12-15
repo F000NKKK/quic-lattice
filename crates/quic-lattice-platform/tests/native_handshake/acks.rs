@@ -9,8 +9,8 @@ pub(super) async fn acknowledge_short(
     mut round: ShortRound,
 ) {
     use quic_lattice_model::{
-        AckDelayPolicy, AckEvent, PacketNumberSpace, PathRecovery, ProbePhase, RecoveryAction,
-        RecoveryTimers, RttEstimator, SpaceTimers,
+        AckEvent, PacketNumberSpace, PathRecovery, RecoveryAction, RecoveryTimers, RttEstimator,
+        SpaceTimers,
     };
 
     // Both endpoints used the first three short packet numbers for the
@@ -23,9 +23,17 @@ pub(super) async fn acknowledge_short(
     };
     // This test gives the model the post-handshake timer policy; it does not
     // implement QUIC's handshake-confirmation state machine.
-    let phase = ProbePhase::Confirmed {
-        max_ack_delay: Duration::ZERO,
+    let timing =
+        quic_lattice_wire::decode_ack_timing(sender.tls.quic_transport_parameters().unwrap())
+            .unwrap();
+    let (exponent, cap_ms, expected_micros) = if receiver.source == b"server00" {
+        (5, 17, 224)
+    } else {
+        (3, 25, 56)
     };
+    assert_eq!(timing.exponent(), exponent);
+    assert_eq!(timing.max_delay(), Duration::from_millis(cap_ms));
+    let phase = timing.confirmed_probe_phase();
     let armed = recovery
         .next_deadline(before, round.epoch.elapsed(), phase)
         .unwrap();
@@ -40,12 +48,14 @@ pub(super) async fn acknowledge_short(
         receiver,
         (sender_socket, receiver_socket),
         &round.received,
-        ack_number,
+        (ack_number, VarInt::new(7).unwrap()),
         Some(PacketNumber::new(2).unwrap()),
         &mut input,
     )
     .await;
     let received_at = round.epoch.elapsed();
+    let decoded_delay = timing.decode_delay(frame.delay());
+    assert_eq!(decoded_delay, Duration::from_micros(expected_micros));
     let mut expected = [0, 1, 2].into_iter();
     let result = recovery
         .receive_ack(
@@ -54,8 +64,8 @@ pub(super) async fn acknowledge_short(
             AckEvent {
                 now: round.epoch.elapsed(),
                 received_at,
-                ack_delay: Duration::ZERO,
-                delay_policy: AckDelayPolicy::Ignore,
+                ack_delay: decoded_delay,
+                delay_policy: timing.recovery_policy(PacketNumberSpace::ApplicationData, true),
                 peer_validated_local_address: true,
             },
             |sent| assert_eq!(Some(sent.number.get()), expected.next()),
@@ -87,7 +97,7 @@ pub(super) async fn exchange_ack<'a>(
     receiver: &Peer<'_>,
     (sender_socket, receiver_socket): (&impl UdpSocket, &impl UdpSocket),
     history: &super::AckHistory<8>,
-    ack_number: PacketNumber,
+    (ack_number, raw_delay): (PacketNumber, VarInt),
     largest_received: Option<PacketNumber>,
     input: &'a mut [u8; 128],
 ) -> quic_lattice_wire::AckFrameRef<'a> {
@@ -98,7 +108,7 @@ pub(super) async fn exchange_ack<'a>(
     let payload = &mut datagram[header.payload_offset()..];
     let capacity = payload.len();
     let frame_len = capacity
-        - encode_ack(history.ranges(), VarInt::ZERO, None, payload)
+        - encode_ack(history.ranges(), raw_delay, None, payload)
             .unwrap()
             .len();
     let size = seal_v1_short_in_place(
@@ -129,6 +139,6 @@ pub(super) async fn exchange_ack<'a>(
         panic!("expected authenticated ACK");
     };
     assert!(rest.is_empty());
-    assert_eq!(frame.delay(), VarInt::ZERO);
+    assert_eq!(frame.delay(), raw_delay);
     frame
 }

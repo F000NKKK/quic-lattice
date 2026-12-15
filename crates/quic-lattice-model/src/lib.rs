@@ -25,7 +25,9 @@ mod sent_packets;
 pub use sent_packets::{
     AckEvidence, ApplyAckError, RecordSendError, SentPacket, SentPacketReservation, SentPackets,
 };
+mod ack_timing;
 mod rtt;
+pub use ack_timing::AckTiming;
 pub use rtt::{AckDelayPolicy, RttEstimator, RttSample};
 mod path_recovery;
 pub use path_recovery::{AckEvent, AckRecovery, PathRecovery};
