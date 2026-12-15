@@ -18,3 +18,19 @@ jobs:
         run: |
           python3 scripts/check_architecture.py --self-test
           python3 scripts/check_architecture.py
+
+  http3-loopback:
+    name: HTTP/3 loopback (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+      - name: Run the authenticated native DoH/3 fixture
+        run: cargo test --locked --manifest-path integration/http3-loopback/Cargo.toml --test doh3

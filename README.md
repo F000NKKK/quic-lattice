@@ -42,8 +42,11 @@ PING, and the next probe interval doubles until a fresh ACK arrives.
 A second loopback test drops a STREAM datagram and confirms that a later
 ACK triggers replay of the missing bytes in a fresh encrypted packet,
 without charging the connection credit again.
-These are test drivers, not a feature claim for HTTP/3. RFC packet
-vectors also exercise packet protection byte for byte.
+The separate [HTTP/3 loopback fixture](integration/http3-loopback) exchanges
+a DNS question and answer over authenticated native UDP, using the HTTP
+Lattice codec. It exchanges control-stream SETTINGS and reassembles an
+out-of-order request. These are test drivers, not a production HTTP/3
+client. RFC packet vectors also exercise packet protection byte for byte.
 
 ## Quick start
 

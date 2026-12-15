@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "quic-http3-loopback"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[features]
+default = ["tls-rustls-ring"]
+tls-rustls-ring = ["quic-lattice-platform/tls-rustls-ring"]
+tls-rustls-aws-lc = ["quic-lattice-platform/tls-rustls-aws-lc"]
+
+[dev-dependencies]
+async-lattice = { version = "=0.2.0", default-features = false, features = ["native"] }
+http-lattice-http3-wire = { git = "https://github.com/F000NKKK/http-lattice", rev = "f86012d0dbbf601d6a88207439d8c20bd0344e8d" }
+http-lattice-model = { git = "https://github.com/F000NKKK/http-lattice", rev = "f86012d0dbbf601d6a88207439d8c20bd0344e8d" }
+quic-lattice-model = { git = "https://github.com/F000NKKK/quic-lattice", rev = "c0c3328aa5e39420097c9773e020613a2159eb86" }
+quic-lattice-platform = { git = "https://github.com/F000NKKK/quic-lattice", rev = "c0c3328aa5e39420097c9773e020613a2159eb86" }
+quic-lattice-wire = { git = "https://github.com/F000NKKK/quic-lattice", rev = "c0c3328aa5e39420097c9773e020613a2159eb86" }
+rcgen = "0.14.10"
+tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "6889518ad795277369b09ac62837d1efef535a79", default-features = false }
+transport-lattice = { git = "https://github.com/F000NKKK/transport-lattice", rev = "c10c42a918c3812cd0298cb15cbe053a8631e67b", default-features = false, features = ["native"] }
