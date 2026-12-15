@@ -61,6 +61,8 @@ The native UDP fixture also receives directly into a Materia lease, opens the sh
 
 The wire layer also reads and writes RESET_STREAM and STOP_SENDING in caller storage. The receive model charges an authenticated reset’s final size once and keeps cancellation distinct from a clean FIN. A native UDP fixture verifies the encrypted RESET_STREAM path; the driver still owns stream scheduling and retransmission.
 
+Connection close frames distinguish transport and application codes; received reason bytes are borrowed. A native UDP test sends an encrypted application close and drives the peer from draining to closed. A production driver still owns the socket, close retransmission policy and path checks.
+
 ## Quick start
 
 Pin the Git revision in application manifests. No TLS feature is needed

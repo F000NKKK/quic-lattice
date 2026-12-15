@@ -382,4 +382,72 @@ pub(super) async fn exchange(
     assert!(!cancelled.is_finished());
     assert!(cancelled.front().is_empty());
     assert_eq!(receiver.used(), v(5));
+
+    // Close the connection independently of the already cancelled stream.
+    // The test drives a protected write and read, not a production endpoint.
+    use quic_lattice_model::ConnectionTermination;
+    use quic_lattice_wire::CloseKind;
+    let close = CloseKind::Application(ApplicationErrorCode::new(0).unwrap());
+    let reason = b"done";
+    let len = close.encoded_len(reason.len()).unwrap();
+    let (reason_bytes, _) = close
+        .prepare(reason.len(), &mut out[ack_header.payload_offset()..])
+        .unwrap();
+    reason_bytes.copy_from_slice(reason);
+    let sealed = seal_v1_short_in_place(
+        &ack_header,
+        PacketNumber::new(1).unwrap(),
+        len,
+        &mut out,
+        &server_seal,
+    )
+    .unwrap();
+    let mut server_close = ConnectionTermination::default();
+    let pto = Duration::from_millis(100);
+    rx.send_to(&out[..sealed], tx.local_addr().unwrap())
+        .await
+        .unwrap();
+    server_close.local_close_sent(epoch.elapsed(), pto);
+    assert!(matches!(
+        server_close,
+        ConnectionTermination::Closing { .. }
+    ));
+
+    let incoming = tx.recv_from(&mut datagram).await.unwrap();
+    assert_eq!(incoming.peer, rx.local_addr().unwrap());
+    assert!(!incoming.truncated);
+    let ReceivedShortPacket::New(plain) = receive_v1_short(
+        &mut datagram[..incoming.len],
+        client.source,
+        &mut ack_reception,
+        false,
+        &client_open,
+    )
+    .unwrap() else {
+        panic!("expected close packet");
+    };
+    let (FrameRef::ConnectionClose(decoded), tail) = FrameRef::parse(plain.payload()).unwrap()
+    else {
+        panic!("expected close frame");
+    };
+    assert!(tail.is_empty());
+    assert_eq!(decoded.kind, close);
+    assert_eq!(decoded.reason, reason);
+    assert_eq!(
+        decoded.reason.as_ptr(),
+        plain.payload()[len - reason.len()..].as_ptr()
+    );
+
+    let mut client_close = ConnectionTermination::default();
+    let now = epoch.elapsed();
+    client_close.peer_close_received(now, pto);
+    assert_eq!(
+        client_close,
+        ConnectionTermination::Draining {
+            until: now + pto * 3
+        }
+    );
+    assert!(!client_close.allows_application());
+    client_close.advance(now + pto * 3);
+    assert_eq!(client_close, ConnectionTermination::Closed);
 }

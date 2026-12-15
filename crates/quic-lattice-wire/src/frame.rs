@@ -1,9 +1,10 @@
 use core::fmt;
 use quic_lattice_model::{StreamId, VarInt};
 
+use crate::connection_close::{APPLICATION_CLOSE, TRANSPORT_CLOSE};
 use crate::flow_credit::{MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS_BIDI, MAX_STREAMS_UNI};
 use crate::stream_control::{RESET_STREAM, STOP_SENDING};
-use crate::{AckFrameRef, FlowCredit, StreamControl};
+use crate::{AckFrameRef, ConnectionCloseRef, FlowCredit, StreamControl};
 
 pub(crate) const STREAM_FRAME_BASE: u8 = 0x08;
 pub(crate) const STREAM_FRAME_FIN: u8 = 0x01;
@@ -47,6 +48,8 @@ pub enum FrameRef<'a> {
     },
     /// Credits advertised by the receiver (RFC 9000 §§19.9–19.11).
     Credit(FlowCredit),
+    /// Connection-wide close, with reason bytes borrowed from the packet.
+    ConnectionClose(ConnectionCloseRef<'a>),
     /// The server's handshake confirmation marker.
     HandshakeDone,
 }
@@ -82,6 +85,10 @@ impl<'a> FrameRef<'a> {
             MAX_DATA | MAX_STREAM_DATA | MAX_STREAMS_BIDI | MAX_STREAMS_UNI => {
                 let (credit, tail) = FlowCredit::decode(kind.get(), rest)?;
                 (Self::Credit(credit), tail)
+            }
+            kind @ (TRANSPORT_CLOSE | APPLICATION_CLOSE) => {
+                let (close, tail) = ConnectionCloseRef::decode(kind, rest)?;
+                (Self::ConnectionClose(close), tail)
             }
             0x1e => (Self::HandshakeDone, rest),
             _ => return Err(FrameError::UnsupportedType(kind)),
