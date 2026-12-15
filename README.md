@@ -25,7 +25,7 @@ driver. Models can be used without a network or cryptography provider.
 
 | Layer | What it owns |
 | --- | --- |
-| Model | Typed stream IDs, application codes, packet-number reconstruction, bounded ACK history, bounded send journal, packet/time loss thresholds, receive reassembly and final-size validation, byte credit and stream-opening limits. |
+| Model | Typed stream IDs, application codes, packet-number reconstruction, bounded ACK history, bounded send journal, per-path RTT estimates, packet/time loss thresholds, receive reassembly and final-size validation, byte credit and stream-opening limits. |
 | Wire | Borrowed invariant headers and packet boundaries; ACK/ACK_ECN, CRYPTO, STREAM, MAX_DATA, MAX_STREAM_DATA and MAX_STREAMS. A STREAM writer lends the payload range inside the caller's packet buffer. |
 | Platform | Endpoint and stream ports, authenticated long/short packet opening and in-place sealing. Select `tls-rustls-ring` or `tls-rustls-aws-lc` to use TLS Lattice keys. |
 | Facade | One entry point to the three layers without starting background work. |

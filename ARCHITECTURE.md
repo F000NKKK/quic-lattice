@@ -33,7 +33,11 @@ have separate boundaries.
 
 The loss-threshold model classifies one outstanding packet using verified
 ACK evidence from the same packet number space and caller-supplied RTT
-estimates. It does not own RTT sampling, clocks or scheduling.
+estimates. A separate per-path RTT estimator accepts eligible local ACK
+timestamps, caps peer delay only after handshake confirmation, and does not
+adjust the sample below the raw minimum. Variation uses the previous smoothed
+estimate ([RFC 9002 erratum 7539](https://www.rfc-editor.org/errata/eid7539)).
+The driver owns ACK eligibility evidence, path selection, clocks and scheduling.
 A separate bounded send journal per number space retains in-flight metadata,
 applies verified ACK ranges before loss assessment, and returns the earliest
 loss deadline in the driver's monotonic epoch. Backpressure never evicts an
