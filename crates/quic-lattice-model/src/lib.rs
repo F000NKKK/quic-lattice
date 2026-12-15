@@ -18,7 +18,7 @@ pub use stream_receive::{StreamReceive, StreamReceiveError};
 mod receive_window;
 pub use receive_window::{ReceiveWindow, ReceiveWindowError};
 mod packet_number;
-pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth};
+pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth, PacketNumbers};
 mod loss_threshold;
 pub use loss_threshold::{LossAssessment, LossThresholds};
 mod sent_packets;

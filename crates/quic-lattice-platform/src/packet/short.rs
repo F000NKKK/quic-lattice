@@ -1,6 +1,10 @@
 use core::fmt;
-use quic_lattice_model::{PacketNumber, PacketNumberWidth};
+use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWidth};
 use quic_lattice_wire::{HeaderError, ShortHeaderRef, V1_MAX_CONNECTION_ID_LEN};
+
+mod stream;
+
+pub use stream::{SealedStream, StreamChunk, StreamPacketError, seal_stream_v1_short};
 
 use super::{
     LongPacketProtection, LongPacketSealing, OpenLongPacketError, OpenedPayload,
@@ -111,6 +115,22 @@ pub fn open_v1_short<'a, P: LongPacketProtection>(
     protection: &P,
 ) -> Result<OpenedShortPacket<'a>, OpenShortPacketError<P::Error>> {
     ShortHeaderRef::parse_v1(datagram, destination_len).map_err(OpenShortPacketError::Header)?;
+    open_short_checked(
+        datagram,
+        destination_len,
+        largest_verified,
+        expected_phase,
+        protection,
+    )
+}
+
+fn open_short_checked<'a, P: LongPacketProtection>(
+    datagram: &'a mut [u8],
+    destination_len: usize,
+    largest_verified: Option<PacketNumber>,
+    expected_phase: bool,
+    protection: &P,
+) -> Result<OpenedShortPacket<'a>, OpenShortPacketError<P::Error>> {
     let offset = 1 + destination_len;
     let OpenedPayload {
         number,
@@ -129,6 +149,75 @@ pub fn open_v1_short<'a, P: LongPacketProtection>(
         destination: &header[1..offset],
         payload,
         spin: header[0] & 0x20 != 0,
+    })
+}
+
+/// Admission of a protected packet in the connection's application space.
+#[derive(Debug)]
+pub enum ReceivedShortPacket<'a> {
+    /// Authenticated new packet, whose plaintext may be processed once.
+    New(OpenedShortPacket<'a>),
+    /// Authenticated duplicate; no payload is exposed.
+    Duplicate,
+    /// Authenticated number below the retained history.
+    TooOld,
+}
+
+/// Why the short packet could not be admitted.
+#[derive(Debug)]
+pub enum ReceiveShortPacketError<E> {
+    /// Header, key phase or authenticated decryption failed.
+    Open(OpenShortPacketError<E>),
+    /// The unprotected destination ID belongs to another connection.
+    Destination,
+}
+
+impl<E: fmt::Display> fmt::Display for ReceiveShortPacketError<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(error) => fmt::Display::fmt(error, out),
+            Self::Destination => out.write_str("QUIC packet is for a different connection"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ReceiveShortPacketError<E> {}
+
+/// Accepts one selected-key short packet from an already routed datagram.
+///
+/// The caller checks source/path and UDP truncation and handles key updates
+/// and stateless resets separately. A mismatched CID is rejected before
+/// decryption. Failed authentication and key-phase checks leave ACK history
+/// unchanged. Authenticate and admit only once, then apply frames to the
+/// connection's stream, credit and recovery state.
+pub fn receive_v1_short<'a, P: LongPacketProtection, const N: usize>(
+    datagram: &'a mut [u8],
+    destination: &[u8],
+    history: &mut AckHistory<N>,
+    expected_phase: bool,
+    protection: &P,
+) -> Result<ReceivedShortPacket<'a>, ReceiveShortPacketError<P::Error>> {
+    let header = ShortHeaderRef::parse_v1(datagram, destination.len())
+        .map_err(|error| ReceiveShortPacketError::Open(OpenShortPacketError::Header(error)))?;
+    if header.destination_id() != destination {
+        return Err(ReceiveShortPacketError::Destination);
+    }
+    let largest = history
+        .ranges()
+        .first()
+        .and_then(|range| PacketNumber::new(range.largest));
+    let packet = open_short_checked(
+        datagram,
+        destination.len(),
+        largest,
+        expected_phase,
+        protection,
+    )
+    .map_err(ReceiveShortPacketError::Open)?;
+    Ok(match history.record(packet.number()) {
+        AckAdmission::New => ReceivedShortPacket::New(packet),
+        AckAdmission::Duplicate => ReceivedShortPacket::Duplicate,
+        AckAdmission::TooOld => ReceivedShortPacket::TooOld,
     })
 }
 

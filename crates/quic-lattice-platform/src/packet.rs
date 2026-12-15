@@ -1,4 +1,4 @@
-//! Seal and open length-bounded QUIC v1 long packets with a selected crypto provider.
+//! Seal and open QUIC v1 long and short packets with a selected crypto provider.
 use core::fmt;
 use quic_lattice_model::{
     AckAdmission, AckHistory, PacketNumber, PacketNumberError, PacketNumberWidth,
@@ -12,8 +12,9 @@ pub use crypto_receive::{CryptoReceiveError, RustlsCryptoReceive};
 
 mod short;
 pub use short::{
-    OpenShortPacketError, OpenedShortPacket, SealShortPacketError, ShortHeader, open_v1_short,
-    seal_v1_short_in_place,
+    OpenShortPacketError, OpenedShortPacket, ReceiveShortPacketError, ReceivedShortPacket,
+    SealShortPacketError, SealedStream, ShortHeader, StreamChunk, StreamPacketError, open_v1_short,
+    receive_v1_short, seal_stream_v1_short, seal_v1_short_in_place,
 };
 mod seal;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]

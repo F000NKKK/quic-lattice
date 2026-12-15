@@ -15,6 +15,19 @@
 - The facade re-exports these interfaces. Integration tests inject Async
   Lattice and native Transport Lattice; no production driver is selected.
 
+## Protected stream packets
+
+The Application Data dispatcher can reject a wrong destination ID before
+opening a packet, then authenticate and admit its number against the caller's
+existing ACK history before delivering frames. The receiver neither accepts
+new paths nor manages key updates. The stream writer preflights packet size
+and flow credit before sealing directly into the caller's datagram buffer.
+A non-wrapping allocator owns packet numbers across key phases; a failed
+or abandoned seal never reissues a number. The returned datagram holds its
+STREAM credit reservation until the driver commits confirmed UDP admission.
+The driver still owns sent-number validation, packet scheduling, retransmission
+bytes, stream lifecycle and congestion control.
+
 ## Ownership and effects
 
 On send, the caller owns the packet buffer. STREAM encoding validates the

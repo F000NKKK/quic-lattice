@@ -46,7 +46,11 @@ The separate [HTTP/3 loopback fixture](integration/http3-loopback) exchanges
 a DNS question and answer over authenticated native UDP, using the HTTP
 Lattice codec. It exchanges control-stream SETTINGS and reassembles an
 out-of-order request. These are test drivers, not a production HTTP/3
-client. RFC packet vectors also exercise packet protection byte for byte.
+client. The platform's reusable 1-RTT stream packet path now seals a
+STREAM in caller-owned storage, commits credit after UDP acceptance and
+admits authenticated incoming packet numbers only once. The native
+platform test exercises a cancelled draft, a duplicate datagram and an
+empty FIN. RFC packet vectors also exercise packet protection byte for byte.
 
 ## Quick start
 

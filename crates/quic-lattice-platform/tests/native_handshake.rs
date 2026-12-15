@@ -27,6 +27,8 @@ use acks::acknowledge_short;
 mod probe;
 #[path = "native_handshake/replay.rs"]
 mod replay;
+#[path = "native_handshake/stream_packet.rs"]
+mod stream_packet;
 
 const CLIENT_PARAMS: &[u8] = b"\x0f\x08client00";
 // Connection ID parameters plus initial byte/stream opening credit.
@@ -229,15 +231,27 @@ async fn send_short(
 
 #[test]
 fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
-    native_handshake(false);
+    native_handshake(Scenario::Recovery);
 }
 
 #[test]
 fn restores_stream_after_dropping_an_encrypted_packet() {
-    native_handshake(true);
+    native_handshake(Scenario::Replay);
 }
 
-fn native_handshake(replay_loss: bool) {
+#[test]
+fn admits_prepared_stream_data_and_fin_only_once_over_native_udp() {
+    native_handshake(Scenario::StreamPacket);
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Recovery,
+    Replay,
+    StreamPacket,
+}
+
+fn native_handshake(scenario: Scenario) {
     let mut scratch = Scratch::new();
     let (mut client, mut server) = peers(&mut scratch, CLIENT_PARAMS, SERVER_PARAMS);
     let mut runtime = Runtime::new().unwrap();
@@ -262,8 +276,19 @@ fn native_handshake(replay_loss: bool) {
                     let server_credit =
                         decode_initial_credit(client.tls.quic_transport_parameters().unwrap())
                             .unwrap();
-                    if replay_loss {
+                    if matches!(scenario, Scenario::Replay) {
                         replay::restore_stream(
+                            &client,
+                            &server,
+                            &client_socket,
+                            &server_socket,
+                            server_credit,
+                        )
+                        .await;
+                        break;
+                    }
+                    if matches!(scenario, Scenario::StreamPacket) {
+                        stream_packet::exchange(
                             &client,
                             &server,
                             &client_socket,

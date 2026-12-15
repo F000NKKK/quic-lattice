@@ -79,6 +79,41 @@ impl PacketNumber {
     }
 }
 
+/// Monotonic send allocation for one QUIC packet-number space.
+///
+/// Keep one sequence for the space, including across key updates. A number
+/// already issued is consumed even if sealing or the transport later fails.
+/// ACK validation separately tracks which issued numbers were actually sent.
+#[derive(Debug)]
+pub struct PacketNumbers {
+    next: u64,
+}
+
+impl PacketNumbers {
+    /// Starts this space at its first packet number.
+    pub const fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    /// The next number, or none when this space is exhausted.
+    pub const fn peek(&self) -> Option<PacketNumber> {
+        PacketNumber::new(self.next)
+    }
+
+    /// Consumes the next number, without wrapping at the protocol maximum.
+    pub fn take_next(&mut self) -> Option<PacketNumber> {
+        let number = self.peek()?;
+        self.next += 1;
+        Some(number)
+    }
+}
+
+impl Default for PacketNumbers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A field that cannot yield an in-range packet number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketNumberError {
@@ -152,5 +187,24 @@ mod tests {
             );
             assert_eq!(tail, &input[width.bytes()..]);
         }
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn application_number_owner_never_wraps_or_reissues() {
+        let mut numbers = PacketNumbers::default();
+        assert_eq!(numbers.peek().unwrap().get(), 0);
+        assert_eq!(numbers.take_next().unwrap().get(), 0);
+        assert_eq!(numbers.take_next().unwrap().get(), 1);
+        let mut last = PacketNumbers {
+            next: PacketNumber::MAX,
+        };
+        assert_eq!(last.take_next().unwrap().get(), PacketNumber::MAX);
+        assert!(last.peek().is_none());
+        assert!(last.take_next().is_none());
     }
 }
