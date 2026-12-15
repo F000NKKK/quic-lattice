@@ -39,3 +39,25 @@ stops at a malformed boundary. The credit decoder uses it to project six initial
 flow-control values from a borrowed TLS
 transport-parameter block. The caller must authenticate TLS and validate the other
 transport parameters before applying peer limits.
+
+## Executable workspace boundaries
+
+The four-crate graph is checked by [scripts/check_architecture.py](scripts/check_architecture.py).
+Model has no dependencies; wire depends only on Model. Platform uses the
+Async contracts, Model and Wire, with optional TLS packet-protection support.
+Native Async, Transport and rcgen are target-specific development dependencies.
+The facade re-exports these three layers and forwards named Ring/AWS-LC
+profiles; defaults stay empty. The policy checks declared normal/dev/build
+edges, targets, optionality, workspace identity and requested/default features.
+New declarations require explicit architecture review.
+
+The independent architecture workflow uses the Rust 1.100 workspace MSRV.
+Run from the root with Python 3 and Cargo:
+
+```sh
+python3 scripts/check_architecture.py --self-test
+python3 scripts/check_architecture.py
+```
+
+This declaration check does not establish authentication, packet correctness,
+transitive dependency identity or a production QUIC connection driver.
