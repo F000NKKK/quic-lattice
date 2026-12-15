@@ -12,11 +12,11 @@ pub use crypto_receive::{CryptoReceiveError, RustlsCryptoReceive};
 
 mod short;
 pub use short::{
-    AckPacketError, OpenShortPacketError, OpenedShortPacket, ReceiveShortPacketError,
-    ReceivedShortPacket, SealShortPacketError, SealedStream, ShortHeader, StreamChunk,
-    StreamPacketError, TrackedAck, TrackedStream, open_v1_short, receive_v1_short,
-    seal_stream_v1_short, seal_tracked_ack_v1_short, seal_tracked_stream_v1_short,
-    seal_v1_short_in_place,
+    AckPacketError, OpenShortPacketError, OpenedShortPacket, OwnedShortAdmission, OwnedShortError,
+    OwnedShortPacket, ReceiveShortPacketError, ReceivedShortPacket, SealShortPacketError,
+    SealedStream, ShortHeader, StreamChunk, StreamPacketError, TrackedAck, TrackedStream,
+    open_v1_short, receive_v1_short, receive_v1_short_owned, seal_stream_v1_short,
+    seal_tracked_ack_v1_short, seal_tracked_stream_v1_short, seal_v1_short_in_place,
 };
 mod seal;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]

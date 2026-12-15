@@ -1,13 +1,19 @@
-use std::time::{Duration, Instant};
+use std::{
+    alloc::Layout,
+    time::{Duration, Instant},
+};
+
+use async_lattice::io::OwnedBuffer;
+use mem_materia::native::{PoolError, SlabPool};
 
 use quic_lattice_model::{
     AckDelayPolicy, AckEvent, AckHistory, ConnectionReceive, ConnectionSend, InitialCredit,
     PacketNumberWidth, PacketNumbers, PathRecovery, RttEstimator, SentPackets, StreamId, VarInt,
 };
 use quic_lattice_platform::packet::{
-    ReceiveShortPacketError, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer,
-    ShortHeader, StreamChunk, receive_v1_short, seal_tracked_ack_v1_short,
-    seal_tracked_stream_v1_short,
+    OwnedShortAdmission, ReceiveShortPacketError, ReceivedShortPacket, RustlsPacketOpener,
+    RustlsPacketSealer, ShortHeader, StreamChunk, receive_v1_short, receive_v1_short_owned,
+    seal_tracked_ack_v1_short, seal_tracked_stream_v1_short,
 };
 use quic_lattice_wire::{AckFrameEncoder, FrameRef};
 use transport_lattice::platform::UdpSocket;
@@ -79,11 +85,15 @@ pub(super) async fn exchange(
         .unwrap();
     assert_eq!(packet.commit(), 3);
 
-    let received = rx.recv_from(&mut datagram).await.unwrap();
+    let headroom = 17;
+    let pool = SlabPool::new(Layout::from_size_align(128, 64).unwrap(), 1).unwrap();
+    let mut lease = pool.try_acquire().unwrap();
+    let original_address = lease.as_ref().as_ptr();
+    let received = rx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
     assert_eq!(received.peer, tx.local_addr().unwrap());
     assert_eq!(received.len, len);
     assert!(!received.truncated);
-    let mut cid_probe = datagram;
+    let mut cid_probe = out;
     assert!(matches!(
         receive_v1_short(
             &mut cid_probe[..received.len],
@@ -94,9 +104,9 @@ pub(super) async fn exchange(
         ),
         Err(ReceiveShortPacketError::Destination)
     ));
-    assert_eq!(cid_probe, datagram, "wrong CID never reaches protection");
+    assert_eq!(cid_probe, out, "wrong CID never reaches protection");
     assert!(history.ranges().is_empty());
-    let mut tag_failure = datagram;
+    let mut tag_failure = out;
     tag_failure[received.len - 1] ^= 1;
     assert!(matches!(
         receive_v1_short(
@@ -109,16 +119,21 @@ pub(super) async fn exchange(
         Err(ReceiveShortPacketError::Open(_))
     ));
     assert!(history.ranges().is_empty());
-    let ReceivedShortPacket::New(plain) = receive_v1_short(
-        &mut datagram[..received.len],
-        server.source,
-        &mut history,
-        false,
-        &open,
-    )
-    .unwrap() else {
+    let mut owned = OwnedBuffer::new(lease);
+    owned.retain(headroom..headroom + received.len).unwrap();
+    let OwnedShortAdmission::New(plain) =
+        receive_v1_short_owned(owned, server.source, &mut history, false, &open).unwrap()
+    else {
         panic!("expected application packet")
     };
+    assert_eq!(plain.number().get(), 1);
+    assert!(!plain.spin());
+    assert_eq!(
+        plain.payload().as_ptr(),
+        original_address.wrapping_add(headroom + header.payload_offset())
+    );
+    let plain = plain.into_payload();
+    assert!(matches!(pool.try_acquire(), Err(PoolError::Exhausted)));
     let (
         FrameRef::Stream {
             id: active,
@@ -127,7 +142,7 @@ pub(super) async fn exchange(
             data,
         },
         remaining,
-    ) = FrameRef::parse(plain.payload()).unwrap()
+    ) = FrameRef::parse(plain.as_ref()).unwrap()
     else {
         panic!("expected STREAM frame")
     };
@@ -135,22 +150,40 @@ pub(super) async fn exchange(
     assert_eq!((active, offset, fin), (id, VarInt::ZERO, false));
     assert_eq!(receiver.receive(active, offset, data, fin), Ok(3));
 
-    // Model an ordinary network duplicate. It cannot reach the receive window.
+    drop(plain);
+    let mut lease = pool.try_acquire().unwrap();
+    assert_eq!(lease.as_ref().as_ptr(), original_address);
+
+    // An ordinary duplicate releases its lease without exposing frames.
     tx.send_to(&out[..len], rx.local_addr().unwrap())
         .await
         .unwrap();
-    let duplicate = rx.recv_from(&mut datagram).await.unwrap();
+    let duplicate = rx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
+    assert!(!duplicate.truncated);
+    let mut owned = OwnedBuffer::new(lease);
+    owned.retain(headroom..headroom + duplicate.len).unwrap();
     assert!(matches!(
-        receive_v1_short(
-            &mut datagram[..duplicate.len],
-            server.source,
-            &mut history,
-            false,
-            &open
-        )
-        .unwrap(),
-        ReceivedShortPacket::Duplicate
+        receive_v1_short_owned(owned, server.source, &mut history, false, &open).unwrap(),
+        OwnedShortAdmission::Duplicate
     ));
+    assert!(pool.try_acquire().is_ok());
+    let mut lease = pool.try_acquire().unwrap();
+    tx.send_to(&out[..len], rx.local_addr().unwrap())
+        .await
+        .unwrap();
+    let wrong = rx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
+    assert!(!wrong.truncated);
+    let mut owned = OwnedBuffer::new(lease);
+    owned.retain(headroom..headroom + wrong.len).unwrap();
+    assert!(matches!(
+        receive_v1_short_owned(owned, b"not-here", &mut history, false, &open),
+        Err(
+            quic_lattice_platform::packet::OwnedShortError::Verification(
+                ReceiveShortPacketError::Destination
+            )
+        )
+    ));
+    assert!(pool.try_acquire().is_ok());
     assert_eq!(receiver.used(), v(3));
     assert_eq!(history.ranges().len(), 1);
 

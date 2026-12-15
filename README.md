@@ -57,6 +57,8 @@ records the accepted send without creating a packet in flight.
 
 Native ACK tests also use peer-advertised ACK timing from the authenticated TLS extension. The parser borrows the extension bytes, applies RFC defaults, and rejects duplicate or out-of-range timing fields.
 
+The native UDP fixture also receives directly into a Materia lease, opens the short packet in place, and moves the original owner into a plaintext view. The fixture checks pointer identity even when the UDP payload starts after reserved headroom. Stream reassembly into its separate receive window is not included in this zero-copy guarantee.
+
 ## Quick start
 
 Pin the Git revision in application manifests. No TLS feature is needed

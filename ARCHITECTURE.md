@@ -33,6 +33,8 @@ datagram buffer. It records a number only after UDP accepts the send, without
 occupying a flight slot or arming PTO. It refuses to add PADDING to meet an
 unusual protection sample size, because PADDING belongs to bytes in flight.
 
+The owned short receive path consumes a narrowed Materia datagram, verifies it in place, and returns a narrower plaintext range of the same owner. Rejected, duplicate and too-old datagrams release their storage without delivering frames. Callers must bound the visible bytes to the actual nontruncated datagram; UDP routing and stream reassembly remain separate.
+
 ## Ownership and effects
 
 On send, the caller owns the packet buffer. STREAM encoding validates the

@@ -3,7 +3,9 @@ use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWid
 use quic_lattice_wire::{HeaderError, ShortHeaderRef, V1_MAX_CONNECTION_ID_LEN};
 
 mod ack;
+mod owned;
 mod stream;
+pub use owned::{OwnedShortAdmission, OwnedShortError, OwnedShortPacket, receive_v1_short_owned};
 
 pub use ack::{AckPacketError, TrackedAck, seal_tracked_ack_v1_short};
 
@@ -59,6 +61,7 @@ pub struct OpenedShortPacket<'a> {
     destination: &'a [u8],
     payload: &'a [u8],
     spin: bool,
+    header_len: usize,
 }
 
 impl<'a> OpenedShortPacket<'a> {
@@ -155,6 +158,7 @@ fn open_short_checked<'a, P: LongPacketProtection>(
         destination: &header[1..offset],
         payload,
         spin: header[0] & 0x20 != 0,
+        header_len: header.len(),
     })
 }
 
@@ -203,6 +207,21 @@ pub fn receive_v1_short<'a, P: LongPacketProtection, const N: usize>(
     expected_phase: bool,
     protection: &P,
 ) -> Result<ReceivedShortPacket<'a>, ReceiveShortPacketError<P::Error>> {
+    let packet = verify_v1_short(datagram, destination, history, expected_phase, protection)?;
+    Ok(match history.record(packet.number()) {
+        AckAdmission::New => ReceivedShortPacket::New(packet),
+        AckAdmission::Duplicate => ReceivedShortPacket::Duplicate,
+        AckAdmission::TooOld => ReceivedShortPacket::TooOld,
+    })
+}
+
+fn verify_v1_short<'a, P: LongPacketProtection, const N: usize>(
+    datagram: &'a mut [u8],
+    destination: &[u8],
+    history: &AckHistory<N>,
+    expected_phase: bool,
+    protection: &P,
+) -> Result<OpenedShortPacket<'a>, ReceiveShortPacketError<P::Error>> {
     let header = ShortHeaderRef::parse_v1(datagram, destination.len())
         .map_err(|error| ReceiveShortPacketError::Open(OpenShortPacketError::Header(error)))?;
     if header.destination_id() != destination {
@@ -212,19 +231,14 @@ pub fn receive_v1_short<'a, P: LongPacketProtection, const N: usize>(
         .ranges()
         .first()
         .and_then(|range| PacketNumber::new(range.largest));
-    let packet = open_short_checked(
+    open_short_checked(
         datagram,
         destination.len(),
         largest,
         expected_phase,
         protection,
     )
-    .map_err(ReceiveShortPacketError::Open)?;
-    Ok(match history.record(packet.number()) {
-        AckAdmission::New => ReceivedShortPacket::New(packet),
-        AckAdmission::Duplicate => ReceivedShortPacket::Duplicate,
-        AckAdmission::TooOld => ReceivedShortPacket::TooOld,
-    })
+    .map_err(ReceiveShortPacketError::Open)
 }
 
 /// Shared output/protection errors for short packets.

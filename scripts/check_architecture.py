@@ -15,6 +15,7 @@ WIRE = FACADE + "-wire"
 ASYNC = "async-lattice"
 TLS = "tls-lattice"
 TRANSPORT = "transport-lattice"
+MATERIA = "mem-materia"
 TARGET = 'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'
 PLATFORMS = ("linux", "windows", "macos")
 
@@ -27,7 +28,7 @@ POLICY = {
     MODEL: set(),
     WIRE: {edge(MODEL)},
     PLATFORM: {edge(ASYNC), edge(MODEL), edge(WIRE), edge(TLS, optional=True),
-               *(edge(name, TARGET, kind="dev") for name in (ASYNC, TRANSPORT, "rcgen"))},
+               *(edge(name, TARGET, kind="dev") for name in (ASYNC, TRANSPORT, MATERIA, "rcgen"))},
     FACADE: {edge(MODEL), edge(PLATFORM), edge(WIRE)},
 }
 FEATURES = {
@@ -39,10 +40,10 @@ FEATURES = {
                 for provider in ("ring", "aws-lc")}},
 }
 DEP_FEATURES = {(PLATFORM, edge(name, TARGET, kind="dev")): {"native"}
-                for name in (ASYNC, TRANSPORT)}
+                for name in (ASYNC, TRANSPORT, MATERIA)}
 NO_DEFAULTS = {
     (PLATFORM, edge(ASYNC)), (PLATFORM, edge(TLS, optional=True)),
-    *((PLATFORM, edge(name, TARGET, kind="dev")) for name in (ASYNC, TRANSPORT)),
+    *((PLATFORM, edge(name, TARGET, kind="dev")) for name in (ASYNC, TRANSPORT, MATERIA)),
 }
 
 
