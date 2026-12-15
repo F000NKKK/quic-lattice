@@ -9,10 +9,10 @@ license = "MPL-2.0"
 repository = "https://github.com/F000NKKK/quic-lattice"
 
 [workspace.dependencies]
-async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "b7c77274e156112b0c7e36052d5e15b031c8e23e", version = "0.1.0", default-features = false }
-transport-lattice = { git = "https://github.com/F000NKKK/transport-lattice", rev = "7b1b82fc3660bf5fa44937850b57e6df99db77fa", version = "0.1.0", default-features = false }
+async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "2978c29561ec2804c4c0250a565d37c34df95af5", version = "0.1.0", default-features = false }
+transport-lattice = { git = "https://github.com/F000NKKK/transport-lattice", rev = "fc18794c32482f866d649f0d19fe8de87ce6ff14", version = "0.1.0", default-features = false }
 rcgen = "0.14.10"
 quic-lattice-model = { path = "crates/quic-lattice-model", version = "0.1.0" }
 quic-lattice-platform = { path = "crates/quic-lattice-platform", version = "0.1.0" }
 quic-lattice-wire = { path = "crates/quic-lattice-wire", version = "0.1.0" }
-tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "90c22abaf14b0b9091c2f6c8e2eec65a69adc479", version = "0.1.0", default-features = false }
+tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "b64441a0e9ab336388eb18f5d19e89d79b91c813", version = "0.1.0", default-features = false }
