@@ -18,5 +18,7 @@ The test drives the existing TLS, packet, flow-credit and stream primitives
 explicitly. It does not expose a QUIC connection provider or a DNS resolver
 backend. It doesn't test arbitrary peers, general retransmission on this
 path, connection reuse or performance. The TLS flight helper is shared with
-the QUIC platform tests. The standalone workspace pins the same QUIC model
-revision as the selected HTTP codec; it cannot change the production graph.
+the QUIC platform tests. The standalone workspace uses the current checkout's
+QUIC crates. Its local Cargo patch gives the pinned HTTP codec that same QUIC
+model, so both sides use one `VarInt` type. The override is test-only and does
+not change the production dependency graph.

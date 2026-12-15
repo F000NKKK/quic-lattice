@@ -426,12 +426,10 @@ dependencies = [
 [[package]]
 name = "quic-lattice-model"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/quic-lattice?rev=c0c3328aa5e39420097c9773e020613a2159eb86#c0c3328aa5e39420097c9773e020613a2159eb86"
 
 [[package]]
 name = "quic-lattice-platform"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/quic-lattice?rev=c0c3328aa5e39420097c9773e020613a2159eb86#c0c3328aa5e39420097c9773e020613a2159eb86"
 dependencies = [
  "async-lattice",
  "quic-lattice-model",
@@ -442,7 +440,6 @@ dependencies = [
 [[package]]
 name = "quic-lattice-wire"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/quic-lattice?rev=c0c3328aa5e39420097c9773e020613a2159eb86#c0c3328aa5e39420097c9773e020613a2159eb86"
 dependencies = [
  "quic-lattice-model",
 ]
