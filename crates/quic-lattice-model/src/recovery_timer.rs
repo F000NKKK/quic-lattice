@@ -76,6 +76,49 @@ pub struct RecoveryDeadline {
     pub action: RecoveryAction,
 }
 
+/// The connection-wide probe backoff exponent (RFC 9002 §6.2).
+/// Choosing or inspecting a deadline never changes this value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeBackoff {
+    consecutive: u32,
+}
+
+impl ProbeBackoff {
+    /// Pass this value to [RecoveryTimers::next_deadline] for every space.
+    pub const fn exponent(&self) -> u32 {
+        self.consecutive
+    }
+
+    /// Records that a probe round was sent due to PTO. Call once even if two
+    /// datagrams were sent. Blocked writes and loss-only timer events do not
+    /// count as a probe round.
+    pub fn probe_sent(&mut self) {
+        self.consecutive = self.consecutive.saturating_add(1);
+    }
+
+    /// Processes an authenticated ACK after applying its verified ranges.
+    /// The caller reports whether it newly acknowledged a sent packet and
+    /// whether peer validation of the local address is known complete.
+    /// Servers can supply true for the latter under RFC 9002 Appendix A.8.
+    pub fn acknowledged(&mut self, newly_acked: bool, peer_validated_local_address: bool) {
+        if newly_acked && peer_validated_local_address {
+            self.consecutive = 0;
+        }
+    }
+
+    /// Discarding Initial or Handshake keys resets the backoff. A key
+    /// update within Application Data does not discard its number space.
+    /// Remove discarded-space timer inputs before selecting the next timer.
+    pub fn keys_discarded(&mut self, space: PacketNumberSpace) {
+        if matches!(
+            space,
+            PacketNumberSpace::Initial | PacketNumberSpace::Handshake
+        ) {
+            self.consecutive = 0;
+        }
+    }
+}
+
 /// Per-space deadline inputs, excluding spaces whose keys are discarded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryTimers {
@@ -315,6 +358,70 @@ mod tests {
         );
         sent.apply_validated_ack(&ack(3), |_| {}).unwrap();
         assert_eq!(next(timers(&sent, None), ProbePhase::Handshake, 0), None);
+    }
+
+    #[test]
+    fn backoff_is_shared_and_only_resets_on_progress_after_validation() {
+        let timers = RecoveryTimers {
+            initial: send(0),
+            handshake: send(5),
+            ..RecoveryTimers::default()
+        };
+        let mut backoff = ProbeBackoff::default();
+        assert_eq!(
+            next(timers, ProbePhase::Handshake, backoff.exponent()),
+            expected(Initial, 60, Probe)
+        );
+        assert_eq!(
+            backoff.exponent(),
+            0,
+            "selection alone does not count as a send"
+        );
+        backoff.probe_sent();
+        let after_initial_retired = RecoveryTimers {
+            initial: SpaceTimers::default(),
+            ..timers
+        };
+        assert_eq!(
+            next(
+                after_initial_retired,
+                ProbePhase::Handshake,
+                backoff.exponent()
+            ),
+            expected(Handshake, 125, Probe)
+        );
+        backoff.acknowledged(false, true);
+        assert_eq!(backoff.exponent(), 1, "duplicate ACK does not reset");
+        backoff.acknowledged(true, false);
+        assert_eq!(backoff.exponent(), 1, "client awaits address validation");
+        backoff.acknowledged(true, true);
+        assert_eq!(
+            next(
+                after_initial_retired,
+                ProbePhase::Handshake,
+                backoff.exponent()
+            ),
+            expected(Handshake, 65, Probe)
+        );
+    }
+
+    #[test]
+    fn discarded_handshake_spaces_reset_backoff_and_the_counter_cannot_wrap() {
+        for space in [Initial, Handshake] {
+            let mut backoff = ProbeBackoff {
+                consecutive: u32::MAX,
+            };
+            backoff.probe_sent();
+            assert_eq!(backoff.exponent(), u32::MAX);
+            backoff.keys_discarded(ApplicationData);
+            assert_eq!(
+                backoff.exponent(),
+                u32::MAX,
+                "key update does not discard the number space"
+            );
+            backoff.keys_discarded(space);
+            assert_eq!(backoff.exponent(), 0);
+        }
     }
 
     #[test]

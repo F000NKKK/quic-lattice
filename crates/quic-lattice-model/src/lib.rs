@@ -27,7 +27,8 @@ mod rtt;
 pub use rtt::{AckDelayPolicy, RttEstimator, RttSample};
 mod recovery_timer;
 pub use recovery_timer::{
-    PacketNumberSpace, ProbePhase, RecoveryAction, RecoveryDeadline, RecoveryTimers, SpaceTimers,
+    PacketNumberSpace, ProbeBackoff, ProbePhase, RecoveryAction, RecoveryDeadline, RecoveryTimers,
+    SpaceTimers,
 };
 mod varint;
 pub use varint::{VarInt, VarIntError, VarIntWidth};

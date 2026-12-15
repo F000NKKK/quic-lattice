@@ -53,7 +53,9 @@ ack-eliciting send while any ack-eliciting packet is outstanding. Padding
 alone does not keep PTO active; ACK and loss both retire that obligation.
 The selector excludes Application Data PTO before
 handshake confirmation and does not arm a blocked server's PTO. The driver owns
-key transitions, idle timeout, backoff resets, and the actual probe send.
+key transitions, idle timeout and the actual probe send. The connection-wide
+backoff model counts completed probe rounds and applies validated ACK and
+key-discard transitions; reading a deadline never advances it.
 See [RFC 9002 §6.1](https://www.rfc-editor.org/rfc/rfc9002#section-6.1).
 
 Only a future connection driver will own handshake progression, stream
