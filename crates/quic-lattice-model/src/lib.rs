@@ -21,6 +21,8 @@ mod packet_number;
 pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth};
 mod loss_threshold;
 pub use loss_threshold::{LossAssessment, LossThresholds};
+mod sent_packets;
+pub use sent_packets::{ApplyAckError, RecordSendError, SentPacket, SentPackets};
 mod varint;
 pub use varint::{VarInt, VarIntError, VarIntWidth};
 
