@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::{ReceiveWindow, ReceiveWindowError, VarInt};
+use crate::{ApplicationErrorCode, ReceiveWindow, ReceiveWindowError, VarInt};
 
 /// Failure admitting a QUIC STREAM range into one receive direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,17 +30,17 @@ impl fmt::Display for StreamReceiveError {
 
 impl std::error::Error for StreamReceiveError {}
 
-/// Receive-side data and FIN accounting for one QUIC stream direction.
+/// Receive-side data, FIN and RESET_STREAM accounting for one QUIC stream direction.
 ///
 /// Applies the per-stream limits from RFC 9000 §§4.1 and 4.5.
 /// The caller still handles connection credit, stream roles and limits,
-/// RESET_STREAM, and windows advertised to the peer. Feed only admitted
-/// STREAM frames. The backing buffer and bitmap are provided by the caller.
+/// and windows advertised to the peer. Feed only admitted frames. The backing buffer and bitmap are provided by the caller.
 pub struct StreamReceive<'a> {
     window: ReceiveWindow<'a>,
     limit: VarInt,
     highest: VarInt,
     final_size: Option<VarInt>,
+    reset: Option<ApplicationErrorCode>,
 }
 
 impl<'a> StreamReceive<'a> {
@@ -51,6 +51,7 @@ impl<'a> StreamReceive<'a> {
             limit,
             highest: VarInt::ZERO,
             final_size: None,
+            reset: None,
         })
     }
 
@@ -64,30 +65,75 @@ impl<'a> StreamReceive<'a> {
         self.limit = self.limit.max(limit);
     }
 
-    /// Highest end offset of any accepted frame, including an empty FIN.
+    /// Highest accepted end offset, including a FIN or RESET_STREAM.
     pub const fn highest_received(&self) -> VarInt {
         self.highest
     }
 
-    /// Final offset learned from FIN, even if an earlier byte gap remains.
+    /// Final offset learned from FIN or RESET_STREAM.
     pub const fn final_size(&self) -> Option<VarInt> {
         self.final_size
     }
 
     /// True only when the application has consumed all bytes through FIN.
     pub fn is_finished(&self) -> bool {
-        self.final_size == Some(self.window.next_offset())
+        self.reset.is_none() && self.final_size == Some(self.window.next_offset())
     }
 
     /// The first contiguous readable region of the ring buffer, without copying.
     /// If this reaches the end of storage, consume it before borrowing again.
     pub fn front(&self) -> &[u8] {
-        self.window.front()
+        if self.reset.is_some() {
+            &[]
+        } else {
+            self.window.front()
+        }
     }
 
     /// Consumes at most the length returned by `front()`. Failure changes nothing.
     pub fn consume(&mut self, amount: usize) -> bool {
-        self.window.consume(amount)
+        if self.reset.is_some() {
+            amount == 0
+        } else {
+            self.window.consume(amount)
+        }
+    }
+
+    /// Application error from the first accepted reset, distinct from EOF.
+    pub const fn reset_code(&self) -> Option<ApplicationErrorCode> {
+        self.reset
+    }
+
+    /// Accepts a final size and cancels this receive direction. Already
+    /// delivered EOF is preserved; unread bytes stop being visible.
+    /// Further frame retransmissions must still agree with the final size.
+    pub fn reset(
+        &mut self,
+        final_size: VarInt,
+        code: ApplicationErrorCode,
+    ) -> Result<(), StreamReceiveError> {
+        self.validate_reset(final_size)?;
+        self.apply_reset(final_size, code);
+        Ok(())
+    }
+
+    pub(crate) fn validate_reset(&self, size: VarInt) -> Result<(), StreamReceiveError> {
+        if size < self.highest || self.final_size.is_some_and(|known| known != size) {
+            return Err(StreamReceiveError::FinalSize);
+        }
+        if size > self.limit {
+            return Err(StreamReceiveError::FlowControl);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_reset(&mut self, size: VarInt, code: ApplicationErrorCode) {
+        let finished = self.is_finished();
+        self.highest = size;
+        self.final_size = Some(size);
+        if !finished && self.reset.is_none() {
+            self.reset = Some(code);
+        }
     }
 
     /// Inserts one STREAM frame, returning only the number of newly buffered bytes.
@@ -129,6 +175,11 @@ impl<'a> StreamReceive<'a> {
         fin: bool,
         end: VarInt,
     ) -> Result<usize, StreamReceiveError> {
+        if self.reset.is_some() {
+            // Validate late data against the remembered final size, but do
+            // not resurrect delivery, fill gaps or charge received bytes.
+            return Ok(0);
+        }
         let added = self
             .window
             .insert(offset, data)

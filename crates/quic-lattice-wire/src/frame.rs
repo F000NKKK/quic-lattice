@@ -2,7 +2,8 @@ use core::fmt;
 use quic_lattice_model::{StreamId, VarInt};
 
 use crate::flow_credit::{MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS_BIDI, MAX_STREAMS_UNI};
-use crate::{AckFrameRef, FlowCredit};
+use crate::stream_control::{RESET_STREAM, STOP_SENDING};
+use crate::{AckFrameRef, FlowCredit, StreamControl};
 
 pub(crate) const STREAM_FRAME_BASE: u8 = 0x08;
 pub(crate) const STREAM_FRAME_FIN: u8 = 0x01;
@@ -24,6 +25,8 @@ pub enum FrameRef<'a> {
     Ping,
     /// Acknowledged packet ranges and optional ECN counters.
     Ack(AckFrameRef<'a>),
+    /// Stream-local cancellation and error information.
+    StreamControl(StreamControl),
     /// Handshake bytes at an offset within an encryption level.
     Crypto {
         /// Offset within that level's cryptographic byte stream.
@@ -69,6 +72,10 @@ impl<'a> FrameRef<'a> {
             kind @ (2 | 3) => {
                 let (ack, tail) = AckFrameRef::parse(rest, kind == 3)?;
                 (Self::Ack(ack), tail)
+            }
+            kind @ (RESET_STREAM | STOP_SENDING) => {
+                let (control, tail) = StreamControl::decode(kind, rest)?;
+                (Self::StreamControl(control), tail)
             }
             CRYPTO_TYPE_VALUE => return Self::crypto(rest),
             flags @ 0x08..=0x0f => return Self::stream(flags, rest),
@@ -279,8 +286,8 @@ mod tests {
         }
         assert_eq!(FrameRef::parse(&[0x40, 1]), Err(FrameError::NonMinimalType));
         assert_eq!(
-            FrameRef::parse(&[4, 1]),
-            Err(FrameError::UnsupportedType(VarInt::new(4).unwrap()))
+            FrameRef::parse(&[7, 1]),
+            Err(FrameError::UnsupportedType(VarInt::new(7).unwrap()))
         );
     }
 

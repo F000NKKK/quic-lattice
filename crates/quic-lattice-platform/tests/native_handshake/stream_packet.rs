@@ -34,7 +34,9 @@ pub(super) async fn exchange(
     credit.register(id, limits.bidi_remote).unwrap();
     let mut window = [0; 8];
     let mut occupancy = [0; 1];
-    let mut receiver = ConnectionReceive::new(limits.max_data, 1);
+    let mut reset_window = [0; 8];
+    let mut reset_occupancy = [0; 1];
+    let mut receiver = ConnectionReceive::new(limits.max_data, 2);
     receiver
         .register(id, &mut window, &mut occupancy, limits.bidi_remote)
         .unwrap();
@@ -320,4 +322,64 @@ pub(super) async fn exchange(
     assert_eq!(sent.outstanding().len(), 0);
     assert_eq!(sent.last_ack_eliciting_send(), None);
     assert_eq!(credit.used(), v(3));
+
+    // Exercise the new reset wire frame through protected native UDP and
+    // charge its final size without inventing delivered stream bytes.
+    use quic_lattice_model::{ApplicationErrorCode, PacketNumber};
+    use quic_lattice_platform::packet::seal_v1_short_in_place;
+    use quic_lattice_wire::StreamControl;
+    let cancelled = StreamId::new(4).unwrap();
+    receiver
+        .register(cancelled, &mut reset_window, &mut reset_occupancy, v(4))
+        .unwrap();
+    let code = ApplicationErrorCode::new(3).unwrap();
+    let control = StreamControl::Reset {
+        id: cancelled,
+        code,
+        final_size: v(2),
+    };
+    control.encode(&mut out[header.payload_offset()..]).unwrap();
+    let size = seal_v1_short_in_place(
+        &header,
+        PacketNumber::new(3).unwrap(),
+        control.encoded_len(),
+        &mut out,
+        &seal,
+    )
+    .unwrap();
+    tx.send_to(&out[..size], rx.local_addr().unwrap())
+        .await
+        .unwrap();
+    let incoming = rx.recv_from(&mut datagram).await.unwrap();
+    assert_eq!(incoming.peer, tx.local_addr().unwrap());
+    assert!(!incoming.truncated);
+    let ReceivedShortPacket::New(plain) = receive_v1_short(
+        &mut datagram[..incoming.len],
+        server.source,
+        &mut history,
+        false,
+        &open,
+    )
+    .unwrap() else {
+        panic!("expected reset packet");
+    };
+    let (
+        FrameRef::StreamControl(StreamControl::Reset {
+            id: reset_id,
+            code: reset_code,
+            final_size,
+        }),
+        tail,
+    ) = FrameRef::parse(plain.payload()).unwrap()
+    else {
+        panic!("expected reset frame");
+    };
+    assert!(tail.is_empty());
+    assert_eq!(reset_id, cancelled);
+    receiver.reset(reset_id, final_size, reset_code).unwrap();
+    let cancelled = receiver.stream(cancelled).unwrap();
+    assert_eq!(cancelled.reset_code(), Some(code));
+    assert!(!cancelled.is_finished());
+    assert!(cancelled.front().is_empty());
+    assert_eq!(receiver.used(), v(5));
 }

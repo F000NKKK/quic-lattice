@@ -1,7 +1,7 @@
 use core::fmt;
 use std::collections::HashMap;
 
-use crate::{StreamId, StreamReceive, StreamReceiveError, VarInt};
+use crate::{ApplicationErrorCode, StreamId, StreamReceive, StreamReceiveError, VarInt};
 
 /// Failure registering a receive direction or admitting its STREAM data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +40,7 @@ impl std::error::Error for ConnectionReceiveError {}
 /// Shares the exact stream-local reassembly model, with a bounded metadata
 /// table and caller-owned receive buffers. Charges the sum of stream end-offset
 /// high watermarks (RFC 9000 §4.1), not the count of distinct buffered bytes.
-/// Stream initiation, negotiated MAX_STREAMS, RESET_STREAM, and retirement
+/// Stream initiation, negotiated MAX_STREAMS and retirement
 /// are outside this model; completed entries remain registered.
 pub struct ConnectionReceive<'a> {
     streams: HashMap<StreamId, StreamReceive<'a>>,
@@ -117,6 +117,34 @@ impl<'a> ConnectionReceive<'a> {
             .is_some_and(|stream| stream.consume(amount))
     }
 
+    /// Admits an authenticated RESET_STREAM. The final size consumes
+    /// cumulative credit, including missing bytes, but a repeated reset
+    /// charges nothing. Invalid limits leave both levels unchanged.
+    pub fn reset(
+        &mut self,
+        id: StreamId,
+        final_size: VarInt,
+        code: ApplicationErrorCode,
+    ) -> Result<(), ConnectionReceiveError> {
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or(ConnectionReceiveError::UnknownStream)?;
+        stream
+            .validate_reset(final_size)
+            .map_err(ConnectionReceiveError::Stream)?;
+        let (next, _) = crate::stream_offsets::charge(
+            self.used,
+            self.limit,
+            stream.highest_received(),
+            final_size,
+        )
+        .ok_or(ConnectionReceiveError::FlowControl)?;
+        stream.apply_reset(final_size, code);
+        self.used = next;
+        Ok(())
+    }
+
     /// Admits a packet-verified STREAM frame under both receive limits.
     /// Failed admission leaves the stream state and connection credit unchanged.
     pub fn receive(
@@ -154,6 +182,46 @@ mod tests {
     }
     fn id(value: u64) -> StreamId {
         StreamId::new(value).unwrap()
+    }
+
+    #[test]
+    fn reset_retires_unread_data_without_eof_and_charges_final_size_once() {
+        let (mut a, mut b) = ([0; 8], [0; 8]);
+        let (mut am, mut bm) = ([0; 1], [0; 1]);
+        let mut connection = ConnectionReceive::new(n(10), 2);
+        connection.register(id(0), &mut a, &mut am, n(8)).unwrap();
+        connection.register(id(4), &mut b, &mut bm, n(8)).unwrap();
+        let code = ApplicationErrorCode::new(3).unwrap();
+        assert_eq!(connection.receive(id(0), n(0), b"abc", false), Ok(3));
+        assert_eq!(connection.receive(id(4), n(0), b"xyz", true), Ok(3));
+        assert_eq!(
+            connection.reset(id(0), n(8), code),
+            Err(ConnectionReceiveError::FlowControl)
+        );
+        assert_eq!(connection.used(), n(6));
+        assert_eq!(connection.stream(id(0)).unwrap().front(), b"abc");
+        assert_eq!(connection.reset(id(0), n(7), code), Ok(()));
+        assert_eq!(connection.used(), n(10));
+        assert_eq!(
+            connection.reset(id(0), n(7), ApplicationErrorCode::new(7).unwrap()),
+            Ok(())
+        );
+        let stream = connection.stream(id(0)).unwrap();
+        assert!(!stream.is_finished() && stream.front().is_empty());
+        assert_eq!(stream.reset_code(), Some(code));
+        assert_eq!(connection.receive(id(0), n(3), b"late", true), Ok(0));
+        assert_eq!(
+            connection.reset(id(0), n(6), code),
+            Err(ConnectionReceiveError::Stream(
+                StreamReceiveError::FinalSize
+            ))
+        );
+        assert_eq!(connection.used(), n(10));
+        assert_eq!(connection.stream(id(4)).unwrap().front(), b"xyz");
+        assert!(connection.consume(id(4), 3));
+        assert_eq!(connection.reset(id(4), n(3), code), Ok(()));
+        assert!(connection.stream(id(4)).unwrap().is_finished());
+        assert_eq!(connection.stream(id(4)).unwrap().reset_code(), None);
     }
 
     #[test]

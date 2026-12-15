@@ -11,6 +11,8 @@ mod crypto_encode;
 pub use crypto_encode::{CryptoEncodeError, crypto_encoded_len, encode_crypto};
 mod ack_encode;
 pub use ack_encode::{AckEncodeError, AckFrameEncoder, ack_encoded_len, encode_ack};
+mod stream_control;
+pub use stream_control::{StreamControl, StreamControlEncodeError};
 mod stream_encode;
 pub use stream_encode::{StreamEncodeError, StreamFrameEncoder};
 mod flow_credit;

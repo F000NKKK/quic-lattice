@@ -59,6 +59,8 @@ Native ACK tests also use peer-advertised ACK timing from the authenticated TLS 
 
 The native UDP fixture also receives directly into a Materia lease, opens the short packet in place, and moves the original owner into a plaintext view. The fixture checks pointer identity even when the UDP payload starts after reserved headroom. Stream reassembly into its separate receive window is not included in this zero-copy guarantee.
 
+The wire layer also reads and writes RESET_STREAM and STOP_SENDING in caller storage. The receive model charges an authenticated reset’s final size once and keeps cancellation distinct from a clean FIN. A native UDP fixture verifies the encrypted RESET_STREAM path; the driver still owns stream scheduling and retransmission.
+
 ## Quick start
 
 Pin the Git revision in application manifests. No TLS feature is needed
