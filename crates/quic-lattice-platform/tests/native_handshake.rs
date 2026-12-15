@@ -31,6 +31,8 @@ use transport_lattice::{
 #[path = "native_handshake/acks.rs"]
 mod acks;
 use acks::acknowledge_short;
+#[path = "native_handshake/probe.rs"]
+mod probe;
 
 const ORIGINAL_DCID: &[u8] = b"initial0";
 const CLIENT_CID: &[u8] = b"client00";
@@ -441,7 +443,8 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
         application: None,
     };
     let mut runtime = Runtime::new().unwrap();
-    let provider = NativeProvider::new(runtime.handle().reactor().clone());
+    let reactor = runtime.handle().reactor().clone();
+    let provider = NativeProvider::new(reactor.clone());
     runtime
         .block_on_until(Instant::now() + Duration::from_secs(3), async {
             let local = "127.0.0.1:0".parse().unwrap();
@@ -528,6 +531,14 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                         &server_socket,
                         &client_socket,
                         server_round,
+                    )
+                    .await;
+                    probe::expect_pto_probe(
+                        &client,
+                        &server,
+                        &client_socket,
+                        &server_socket,
+                        |deadline| reactor.sleep_until(deadline),
                     )
                     .await;
                     break;

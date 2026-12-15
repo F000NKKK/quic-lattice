@@ -36,9 +36,11 @@ The portable model and wire codec can be built separately. Linux
 loopback tests use native UDP to exchange authenticated TLS 1.3 CRYPTO
 fragments out of order, negotiate `h3` and carry 1-RTT STREAM data.
 Authenticated 1-RTT ACKs in both directions update the RTT estimate and
-clear the probe deadline for the acknowledged sends. This is a test driver,
-not a feature claim for HTTP/3. RFC packet vectors
-also exercise packet protection byte for byte.
+clear the probe deadline for the acknowledged sends. When an ACK is
+withheld, the native timer fires, the sender transmits an encrypted
+PING, and the next probe interval doubles until a fresh ACK arrives.
+This is a test driver, not a feature claim for HTTP/3. RFC packet
+vectors also exercise packet protection byte for byte.
 
 ## Quick start
 
