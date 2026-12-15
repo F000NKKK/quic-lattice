@@ -43,7 +43,10 @@ applies verified ACK ranges before loss assessment, and returns the earliest
 loss deadline in the driver's monotonic epoch. Backpressure never evicts an
 outstanding packet. The ACK range cursor borrows wire bytes and passes directly
 to the journal; range order is checked before mutation, with no intermediate
-collection. The driver still validates skipped numbers and owns frame replay.
+collection. The journal reports whether the frame's largest retained packet
+was newly acknowledged and whether any newly acknowledged packet elicited an
+ACK. The driver still validates skipped numbers, filters path evidence, and
+owns frame replay.
 A pure recovery timer selector prefers pending time-threshold loss detection to PTO and computes
 probe deadlines with shared backoff. It excludes Application Data PTO before
 handshake confirmation and does not arm a blocked server's PTO. The driver owns

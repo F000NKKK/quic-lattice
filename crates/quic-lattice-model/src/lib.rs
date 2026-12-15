@@ -22,7 +22,7 @@ pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth};
 mod loss_threshold;
 pub use loss_threshold::{LossAssessment, LossThresholds};
 mod sent_packets;
-pub use sent_packets::{ApplyAckError, RecordSendError, SentPacket, SentPackets};
+pub use sent_packets::{AckEvidence, ApplyAckError, RecordSendError, SentPacket, SentPackets};
 mod rtt;
 pub use rtt::{AckDelayPolicy, RttEstimator, RttSample};
 mod recovery_timer;

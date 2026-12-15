@@ -159,7 +159,7 @@ mod tests {
     fn applies_two_ranges_to_the_journal_directly_from_packet_bytes() {
         use std::time::Duration;
 
-        use quic_lattice_model::{PacketNumber, SentPacket, SentPackets};
+        use quic_lattice_model::{PacketNumber, RttSample, SentPacket, SentPackets};
 
         let bytes = [2, 8, 0, 1, 1, 2, 1, 1];
         let (FrameRef::Ack(ack), rest) = FrameRef::parse(&bytes).unwrap() else {
@@ -167,29 +167,45 @@ mod tests {
         };
         let mut sent = SentPackets::new(9);
         for value in 0..=8 {
-            sent.record_send(
-                SentPacket {
-                    number: PacketNumber::new(value).unwrap(),
-                    sent_at: Duration::from_nanos(value),
-                },
-                true,
-            )
-            .unwrap();
+            let packet = SentPacket {
+                number: PacketNumber::new(value).unwrap(),
+                sent_at: Duration::from_nanos(value),
+            };
+            if value == 3 {
+                sent.record_ack_eliciting_send(packet).unwrap();
+            } else {
+                sent.record_send(packet, true).unwrap();
+            }
         }
         let mut expected = [2, 3, 7, 8].into_iter();
-        sent.apply_validated_ack_iter(ack.ranges(), |packet| {
-            assert_eq!(Some(packet.number.get()), expected.next());
-        })
-        .unwrap();
+        let evidence = sent
+            .apply_ack_with_evidence(ack.ranges(), |packet| {
+                assert_eq!(Some(packet.number.get()), expected.next());
+            })
+            .unwrap();
         assert_eq!(expected.next(), None);
+        let sample = RttSample::from_ack(
+            Duration::from_nanos(10),
+            evidence.largest_newly_acked.map(|p| p.sent_at),
+            evidence.newly_acked_ack_eliciting,
+        )
+        .unwrap();
+        assert_eq!(
+            sample.elapsed(),
+            Duration::from_nanos(2),
+            "use packet eight's time, not packet three's"
+        );
         assert!(
             sent.outstanding()
                 .map(|p| p.number.get())
                 .eq([0, 1, 4, 5, 6])
         );
         assert_eq!(FrameRef::parse(rest), Ok((FrameRef::Ping, &[][..])));
-        sent.apply_validated_ack_iter(ack.ranges(), |_| panic!("duplicate ACK"))
+        let repeated = sent
+            .apply_ack_with_evidence(ack.ranges(), |_| panic!("duplicate ACK"))
             .unwrap();
+        assert_eq!(repeated.largest_newly_acked, None);
+        assert!(!repeated.newly_acked_ack_eliciting);
     }
 
     #[test]

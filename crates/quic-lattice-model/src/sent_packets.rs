@@ -31,9 +31,24 @@ pub enum ApplyAckError {
     BeyondLastSend,
 }
 
+/// Newly acknowledged send metadata for an authenticated ACK frame.
+///
+/// The driver must still filter by path before using the metadata for RTT.
+/// A largest number not retained in the in-flight journal cannot supply
+/// a timestamp here (including ACK-only packets or already declared loss).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AckEvidence {
+    /// Metadata only if this ACK's largest number was newly acknowledged
+    /// and still in the journal. Never falls back to a smaller number.
+    pub largest_newly_acked: Option<SentPacket>,
+    /// At least one newly acknowledged record was recorded as ack-eliciting.
+    pub newly_acked_ack_eliciting: bool,
+}
+
 #[derive(Debug)]
 struct Outstanding {
     packet: SentPacket,
+    ack_eliciting: bool,
     // Temporary selection bit for reconciling descending ACK ranges with
     // ascending notifications, without another allocation or a reversed copy.
     acked: bool,
@@ -78,10 +93,28 @@ impl SentPackets {
 
     /// Records a send. Even packets not in flight must update the send
     /// watermark, but they take no journal space. Failures change nothing.
+    ///
+    /// For an explicitly ack-eliciting packet, use
+    /// [Self::record_ack_eliciting_send] to retain its RTT eligibility.
     pub fn record_send(
         &mut self,
         packet: SentPacket,
         in_flight: bool,
+    ) -> Result<(), RecordSendError> {
+        self.record(packet, in_flight, false)
+    }
+
+    /// Records a packet that requests an ACK. Such packets are always
+    /// in flight and use one journal entry.
+    pub fn record_ack_eliciting_send(&mut self, packet: SentPacket) -> Result<(), RecordSendError> {
+        self.record(packet, true, true)
+    }
+
+    fn record(
+        &mut self,
+        packet: SentPacket,
+        in_flight: bool,
+        ack_eliciting: bool,
     ) -> Result<(), RecordSendError> {
         if self
             .last_sent
@@ -95,6 +128,7 @@ impl SentPackets {
             }
             self.outstanding.push(Outstanding {
                 packet,
+                ack_eliciting,
                 acked: false,
             });
         }
@@ -128,8 +162,18 @@ impl SentPackets {
     pub fn apply_validated_ack_iter(
         &mut self,
         ranges: impl Iterator<Item = AckRange> + Clone,
-        mut on_acked: impl FnMut(SentPacket),
+        on_acked: impl FnMut(SentPacket),
     ) -> Result<(), ApplyAckError> {
+        self.apply_ack_with_evidence(ranges, on_acked).map(|_| ())
+    }
+
+    /// Applies a borrowed cursor like [Self::apply_validated_ack_iter] and
+    /// returns exactly this ACK frame's newly acknowledged RTT evidence.
+    pub fn apply_ack_with_evidence(
+        &mut self,
+        ranges: impl Iterator<Item = AckRange> + Clone,
+        mut on_acked: impl FnMut(SentPacket),
+    ) -> Result<AckEvidence, ApplyAckError> {
         let mut validation = ranges.clone();
         let first = validation.next().ok_or(ApplyAckError::InvalidRanges)?;
         if first.smallest > first.largest {
@@ -155,13 +199,18 @@ impl SentPackets {
             }
             entry.acked = ranges.peek().is_some_and(|range| number <= range.largest);
         }
+        let mut evidence = AckEvidence::default();
         self.outstanding.retain(|entry| {
             if entry.acked {
+                if entry.packet.number == highest {
+                    evidence.largest_newly_acked = Some(entry.packet);
+                }
+                evidence.newly_acked_ack_eliciting |= entry.ack_eliciting;
                 on_acked(entry.packet);
             }
             !entry.acked
         });
-        Ok(())
+        Ok(evidence)
     }
 
     /// Removes packets newly classified as lost and reports them in send
@@ -319,6 +368,24 @@ mod tests {
             Err(RecordSendError::OutOfOrder)
         );
         sent.record_send(send(4, 2), true).unwrap();
+    }
+
+    #[test]
+    fn ignored_or_unretained_largest_does_not_reuse_a_smaller_timestamp() {
+        let mut sent = SentPackets::new(3);
+        sent.record_ack_eliciting_send(send(1, 2)).unwrap();
+        sent.record_send(send(2, 3), false).unwrap();
+        let acked = sent
+            .apply_ack_with_evidence([ack(1, 2)].into_iter(), |_| {})
+            .unwrap();
+        assert!(acked.newly_acked_ack_eliciting);
+        assert_eq!(acked.largest_newly_acked, None);
+        sent.record_send(send(3, 4), true).unwrap();
+        let acked = sent
+            .apply_ack_with_evidence([ack(3, 3)].into_iter(), |_| {})
+            .unwrap();
+        assert!(!acked.newly_acked_ack_eliciting);
+        assert_eq!(acked.largest_newly_acked, Some(send(3, 4)));
     }
 
     #[test]
