@@ -121,7 +121,7 @@ pub(super) async fn expect_pto_probe<F: Future<Output = ()>>(
     );
 }
 
-async fn exchange_ping(
+pub(super) async fn exchange_ping(
     sender: &Peer<'_>,
     receiver: &Peer<'_>,
     (tx, rx): (&impl UdpSocket, &impl UdpSocket),

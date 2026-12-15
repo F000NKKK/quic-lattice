@@ -39,7 +39,10 @@ Authenticated 1-RTT ACKs in both directions update the RTT estimate and
 clear the probe deadline for the acknowledged sends. When an ACK is
 withheld, the native timer fires, the sender transmits an encrypted
 PING, and the next probe interval doubles until a fresh ACK arrives.
-This is a test driver, not a feature claim for HTTP/3. RFC packet
+A second loopback test drops a STREAM datagram and confirms that a later
+ACK triggers replay of the missing bytes in a fresh encrypted packet,
+without charging the connection credit again.
+These are test drivers, not a feature claim for HTTP/3. RFC packet
 vectors also exercise packet protection byte for byte.
 
 ## Quick start

@@ -33,6 +33,8 @@ mod acks;
 use acks::acknowledge_short;
 #[path = "native_handshake/probe.rs"]
 mod probe;
+#[path = "native_handshake/replay.rs"]
+mod replay;
 
 const ORIGINAL_DCID: &[u8] = b"initial0";
 const CLIENT_CID: &[u8] = b"client00";
@@ -384,6 +386,15 @@ async fn send_short(
 
 #[test]
 fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
+    native_handshake(false);
+}
+
+#[test]
+fn restores_stream_after_dropping_an_encrypted_packet() {
+    native_handshake(true);
+}
+
+fn native_handshake(replay_loss: bool) {
     #[cfg(feature = "tls-rustls-ring")]
     #[allow(deprecated)]
     let crypto = Arc::new(crypto::ring::default_provider());
@@ -464,6 +475,17 @@ fn authenticates_tls_via_reordered_quic_crypto_over_native_udp() {
                     let server_credit =
                         decode_initial_credit(client.tls.quic_transport_parameters().unwrap())
                             .unwrap();
+                    if replay_loss {
+                        replay::restore_stream(
+                            &client,
+                            &server,
+                            &client_socket,
+                            &server_socket,
+                            server_credit,
+                        )
+                        .await;
+                        break;
+                    }
                     let client_credit =
                         decode_initial_credit(server.tls.quic_transport_parameters().unwrap())
                             .unwrap();
