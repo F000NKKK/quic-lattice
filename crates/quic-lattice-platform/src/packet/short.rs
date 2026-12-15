@@ -3,8 +3,10 @@ use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWid
 use quic_lattice_wire::{HeaderError, ShortHeaderRef, V1_MAX_CONNECTION_ID_LEN};
 
 mod ack;
+mod dispatch;
 mod owned;
 mod stream;
+pub use dispatch::{OwnedPeerClose, ShortDispatch};
 pub use owned::{OwnedShortAdmission, OwnedShortError, OwnedShortPacket, receive_v1_short_owned};
 
 pub use ack::{AckPacketError, TrackedAck, seal_tracked_ack_v1_short};

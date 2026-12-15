@@ -63,6 +63,11 @@ The wire layer also reads and writes RESET_STREAM and STOP_SENDING in caller sto
 
 Connection close frames distinguish transport and application codes; received reason bytes are borrowed. A native UDP test sends an encrypted application close and drives the peer from draining to closed. A production driver still owns the socket, close retransmission policy and path checks.
 
+An admitted owned short packet can apply termination before handing any
+frames to the application. A close retains the original owner for its
+reason; ordinary packets received during closing or draining cannot reach
+application processing.
+
 ## Quick start
 
 Pin the Git revision in application manifests. No TLS feature is needed

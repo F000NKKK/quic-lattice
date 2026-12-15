@@ -12,8 +12,8 @@ use quic_lattice_model::{
 };
 use quic_lattice_platform::packet::{
     OwnedShortAdmission, ReceiveShortPacketError, ReceivedShortPacket, RustlsPacketOpener,
-    RustlsPacketSealer, ShortHeader, StreamChunk, receive_v1_short, receive_v1_short_owned,
-    seal_tracked_ack_v1_short, seal_tracked_stream_v1_short,
+    RustlsPacketSealer, ShortDispatch, ShortHeader, StreamChunk, receive_v1_short,
+    receive_v1_short_owned, seal_tracked_ack_v1_short, seal_tracked_stream_v1_short,
 };
 use quic_lattice_wire::{AckFrameEncoder, FrameRef};
 use transport_lattice::platform::UdpSocket;
@@ -389,9 +389,10 @@ pub(super) async fn exchange(
     use quic_lattice_wire::CloseKind;
     let close = CloseKind::Application(ApplicationErrorCode::new(0).unwrap());
     let reason = b"done";
-    let len = close.encoded_len(reason.len()).unwrap();
+    let len = 1 + close.encoded_len(reason.len()).unwrap();
+    out[ack_header.payload_offset()] = 1; // PING ahead of the close must not be delivered.
     let (reason_bytes, _) = close
-        .prepare(reason.len(), &mut out[ack_header.payload_offset()..])
+        .prepare(reason.len(), &mut out[ack_header.payload_offset() + 1..])
         .unwrap();
     reason_bytes.copy_from_slice(reason);
     let sealed = seal_v1_short_in_place(
@@ -413,11 +414,15 @@ pub(super) async fn exchange(
         ConnectionTermination::Closing { .. }
     ));
 
-    let incoming = tx.recv_from(&mut datagram).await.unwrap();
+    let mut lease = pool.try_acquire().unwrap();
+    let address = lease.as_ref().as_ptr();
+    let incoming = tx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
     assert_eq!(incoming.peer, rx.local_addr().unwrap());
     assert!(!incoming.truncated);
-    let ReceivedShortPacket::New(plain) = receive_v1_short(
-        &mut datagram[..incoming.len],
+    let mut owned = OwnedBuffer::new(lease);
+    owned.retain(headroom..headroom + incoming.len).unwrap();
+    let OwnedShortAdmission::New(plain) = receive_v1_short_owned(
+        owned,
         client.source,
         &mut ack_reception,
         false,
@@ -426,21 +431,22 @@ pub(super) async fn exchange(
     .unwrap() else {
         panic!("expected close packet");
     };
-    let (FrameRef::ConnectionClose(decoded), tail) = FrameRef::parse(plain.payload()).unwrap()
-    else {
-        panic!("expected close frame");
-    };
-    assert!(tail.is_empty());
-    assert_eq!(decoded.kind, close);
-    assert_eq!(decoded.reason, reason);
-    assert_eq!(
-        decoded.reason.as_ptr(),
-        plain.payload()[len - reason.len()..].as_ptr()
-    );
-
     let mut client_close = ConnectionTermination::default();
     let now = epoch.elapsed();
-    client_close.peer_close_received(now, pto);
+    let ShortDispatch::PeerClosed(decoded) = plain
+        .dispatch_termination(&mut client_close, now, pto)
+        .unwrap()
+    else {
+        panic!("expected close to suppress application processing");
+    };
+    assert_eq!(decoded.frame().kind, close);
+    assert_eq!(decoded.frame().reason, reason);
+    assert_eq!(
+        decoded.frame().reason.as_ptr(),
+        address.wrapping_add(headroom + ack_header.payload_offset() + len - reason.len())
+    );
+    assert!(matches!(pool.try_acquire(), Err(PoolError::Exhausted)));
+    drop(decoded);
     assert_eq!(
         client_close,
         ConnectionTermination::Draining {
@@ -448,6 +454,43 @@ pub(super) async fn exchange(
         }
     );
     assert!(!client_close.allows_application());
+
+    // A later authenticated packet from the same peer cannot reopen delivery.
+    out[ack_header.payload_offset()..ack_header.payload_offset() + 4]
+        .copy_from_slice(&[1, 0, 0, 0]);
+    let sealed = seal_v1_short_in_place(
+        &ack_header,
+        PacketNumber::new(2).unwrap(),
+        4,
+        &mut out,
+        &server_seal,
+    )
+    .unwrap();
+    rx.send_to(&out[..sealed], tx.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut lease = pool.try_acquire().unwrap();
+    let late = tx.recv_from(lease.as_mut()).await.unwrap();
+    assert!(!late.truncated);
+    let mut owned = OwnedBuffer::new(lease);
+    owned.retain(0..late.len).unwrap();
+    let OwnedShortAdmission::New(plain) = receive_v1_short_owned(
+        owned,
+        client.source,
+        &mut ack_reception,
+        false,
+        &client_open,
+    )
+    .unwrap() else {
+        panic!("expected a new authenticated packet");
+    };
+    assert!(matches!(
+        plain
+            .dispatch_termination(&mut client_close, now, pto)
+            .unwrap(),
+        ShortDispatch::Discard
+    ));
+    assert!(pool.try_acquire().is_ok());
     client_close.advance(now + pto * 3);
     assert_eq!(client_close, ConnectionTermination::Closed);
 }

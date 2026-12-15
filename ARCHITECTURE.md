@@ -28,6 +28,12 @@ STREAM credit reservation until the driver commits confirmed UDP admission.
 The driver still owns sent-number validation, packet scheduling, retransmission
 bytes, stream lifecycle and congestion control.
 
+An admitted owned short packet can apply connection termination before it is
+handed to an application dispatcher. The check borrows the decoded frames and
+transfers the original owner when returning a close reason. It validates only
+the supported frame sequence, does not schedule an ACK or a response, and does
+not replace the driver's path, packet-number or retransmission policy.
+
 The ACK-only writer borrows validated ranges and encodes them into the final
 datagram buffer. It records a number only after UDP accepts the send, without
 occupying a flight slot or arming PTO. It refuses to add PADDING to meet an

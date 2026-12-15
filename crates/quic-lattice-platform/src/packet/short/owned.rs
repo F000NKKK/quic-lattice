@@ -121,3 +121,70 @@ pub fn receive_v1_short_owned<
         AckAdmission::TooOld => OwnedShortAdmission::TooOld,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::ShortDispatch;
+    use core::time::Duration;
+    use quic_lattice_model::ConnectionTermination;
+    use quic_lattice_wire::{CloseKind, FrameError};
+
+    fn authenticated<const N: usize>(bytes: [u8; N]) -> OwnedShortPacket<[u8; N]> {
+        OwnedShortPacket {
+            number: PacketNumber::new(0).unwrap(),
+            spin: false,
+            plaintext: OwnedBuffer::new(bytes),
+        }
+    }
+
+    #[test]
+    fn ordinary_frames_pass_only_while_open() {
+        let mut state = ConnectionTermination::default();
+        let pto = Duration::from_secs(1);
+        let ShortDispatch::Application(packet) = authenticated([1])
+            .dispatch_termination(&mut state, Duration::ZERO, pto)
+            .unwrap()
+        else {
+            panic!("open state must preserve ordinary data");
+        };
+        assert_eq!(packet.payload(), &[1]);
+
+        state.local_close_sent(Duration::ZERO, pto);
+        assert!(matches!(
+            packet.dispatch_termination(&mut state, pto, pto).unwrap(),
+            ShortDispatch::Closing
+        ));
+        // Even incomplete frame data is discarded once the deadline expires.
+        assert!(matches!(
+            authenticated([0x1d])
+                .dispatch_termination(&mut state, pto * 3, pto)
+                .unwrap(),
+            ShortDispatch::Discard
+        ));
+        assert_eq!(state, ConnectionTermination::Closed);
+    }
+
+    #[test]
+    fn only_a_complete_frame_sequence_can_trigger_peer_close() {
+        let mut state = ConnectionTermination::default();
+        let pto = Duration::from_secs(1);
+        let incomplete = authenticated([0x1d, 0, 0, 0x1d]);
+        assert!(matches!(
+            incomplete.dispatch_termination(&mut state, Duration::ZERO, pto),
+            Err(FrameError::Truncated)
+        ));
+        assert!(state.allows_application());
+        // A transport close followed by an application close: keep the first reason.
+        let valid = authenticated([0x1c, 2, 6, 1, b'a', 0x1d, 0, 1, b'b', 0]);
+        let ShortDispatch::PeerClosed(close) = valid
+            .dispatch_termination(&mut state, Duration::ZERO, pto)
+            .unwrap()
+        else {
+            panic!("expected authenticated close");
+        };
+        assert!(matches!(close.frame().kind, CloseKind::Transport { .. }));
+        assert_eq!(close.frame().reason, b"a");
+        assert_eq!(state, ConnectionTermination::Draining { until: pto * 3 });
+    }
+}
