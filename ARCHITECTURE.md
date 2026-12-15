@@ -48,7 +48,10 @@ was newly acknowledged and whether any newly acknowledged packet elicited an
 ACK. The driver still validates skipped numbers, filters path evidence, and
 owns frame replay.
 A pure recovery timer selector prefers pending time-threshold loss detection to PTO and computes
-probe deadlines with shared backoff. It excludes Application Data PTO before
+probe deadlines with shared backoff. It reads the journal's most recent
+ack-eliciting send while any ack-eliciting packet is outstanding. Padding
+alone does not keep PTO active; ACK and loss both retire that obligation.
+The selector excludes Application Data PTO before
 handshake confirmation and does not arm a blocked server's PTO. The driver owns
 key transitions, idle timeout, backoff resets, and the actual probe send.
 See [RFC 9002 §6.1](https://www.rfc-editor.org/rfc/rfc9002#section-6.1).

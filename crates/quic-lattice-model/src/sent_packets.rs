@@ -54,6 +54,28 @@ struct Outstanding {
     acked: bool,
 }
 
+#[derive(Debug, Default)]
+struct ProbeFlight {
+    last_send: Option<Duration>,
+    count: usize,
+}
+
+impl ProbeFlight {
+    fn record(&mut self, packet: SentPacket) {
+        self.last_send = Some(packet.sent_at);
+        self.count += 1;
+    }
+
+    fn remove(&mut self, entry: &Outstanding) {
+        if entry.ack_eliciting {
+            self.count -= 1;
+            if self.count == 0 {
+                self.last_send = None;
+            }
+        }
+    }
+}
+
 /// A caller-sized journal. Keep one per Initial, Handshake and Application
 /// Data packet number space. This stores metadata only, never packet bytes.
 #[derive(Debug)]
@@ -62,6 +84,7 @@ pub struct SentPackets {
     outstanding: Vec<Outstanding>,
     last_sent: Option<SentPacket>,
     largest_acked: Option<PacketNumber>,
+    probe_flight: ProbeFlight,
 }
 
 impl SentPackets {
@@ -73,6 +96,7 @@ impl SentPackets {
             outstanding: Vec::with_capacity(capacity),
             last_sent: None,
             largest_acked: None,
+            probe_flight: ProbeFlight::default(),
         }
     }
 
@@ -84,6 +108,14 @@ impl SentPackets {
     /// Highest validated acknowledgment applied in this number space.
     pub const fn largest_acked(&self) -> Option<PacketNumber> {
         self.largest_acked
+    }
+
+    /// Latest ack-eliciting send time, while any ack-eliciting packet
+    /// remains outstanding. This can be the time of an already acknowledged
+    /// send; older outstanding packets must not move the PTO anchor backward.
+    /// No time is returned for a journal containing only non-eliciting packets.
+    pub const fn last_ack_eliciting_send(&self) -> Option<Duration> {
+        self.probe_flight.last_send
     }
 
     /// Whether a new in-flight send fits. Check before committing a send.
@@ -131,6 +163,9 @@ impl SentPackets {
                 ack_eliciting,
                 acked: false,
             });
+            if ack_eliciting {
+                self.probe_flight.record(packet);
+            }
         }
         self.last_sent = Some(packet);
         Ok(())
@@ -200,6 +235,7 @@ impl SentPackets {
             entry.acked = ranges.peek().is_some_and(|range| number <= range.largest);
         }
         let mut evidence = AckEvidence::default();
+        let flight = &mut self.probe_flight;
         self.outstanding.retain(|entry| {
             if entry.acked {
                 if entry.packet.number == highest {
@@ -207,6 +243,7 @@ impl SentPackets {
                 }
                 evidence.newly_acked_ack_eliciting |= entry.ack_eliciting;
                 on_acked(entry.packet);
+                flight.remove(entry);
             }
             !entry.acked
         });
@@ -225,6 +262,7 @@ impl SentPackets {
         mut on_lost: impl FnMut(SentPacket, LossAssessment),
     ) -> Option<Duration> {
         let mut next_deadline: Option<Duration> = None;
+        let flight = &mut self.probe_flight;
         self.outstanding.retain(|entry| {
             let packet = entry.packet;
             match thresholds.assess(
@@ -234,6 +272,7 @@ impl SentPackets {
             ) {
                 cause @ (LossAssessment::PacketThreshold | LossAssessment::TimeThreshold) => {
                     on_lost(packet, cause);
+                    flight.remove(entry);
                     false
                 }
                 LossAssessment::Awaiting { retry_in } => {

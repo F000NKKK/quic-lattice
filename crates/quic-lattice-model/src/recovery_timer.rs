@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use crate::RttEstimator;
+use crate::{RttEstimator, SentPackets};
 
 /// Packet number spaces have independent loss deadlines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,17 @@ pub struct SpaceTimers {
     /// Last ack-eliciting send time, supplied only while at least one such
     /// packet is still in flight in this space.
     pub last_ack_eliciting_send: Option<Duration>,
+}
+
+impl SpaceTimers {
+    /// Reads the PTO anchor for this space without walking the send records.
+    /// Pass the loss deadline from the same journal's latest loss assessment.
+    pub const fn from_journal(journal: &SentPackets, loss_at: Option<Duration>) -> Self {
+        Self {
+            loss_at,
+            last_ack_eliciting_send: journal.last_ack_eliciting_send(),
+        }
+    }
 }
 
 /// The endpoint state affecting whether a probe can be sent.
@@ -242,6 +253,68 @@ mod tests {
             assert_eq!(next(t, phase, 1), expected(space, 620, Probe));
         }
         assert_eq!(next(t, ProbePhase::Handshake, 0), None);
+    }
+
+    #[test]
+    fn journal_keeps_latest_eliciting_send_until_the_last_eliciting_packet_leaves() {
+        use crate::{AckRange, PacketNumber, RecordSendError, SentPacket, SentPackets};
+
+        let packet = |number, time| SentPacket {
+            number: PacketNumber::new(number).unwrap(),
+            sent_at: ms(time),
+        };
+        let mut sent = SentPackets::new(3);
+        sent.record_ack_eliciting_send(packet(0, 10)).unwrap();
+        sent.record_ack_eliciting_send(packet(1, 20)).unwrap();
+        sent.record_send(packet(2, 25), true).unwrap(); // PADDING only.
+        assert_eq!(
+            sent.record_ack_eliciting_send(packet(3, 50)),
+            Err(RecordSendError::Full)
+        );
+        let timers = |journal: &SentPackets, loss_at| RecoveryTimers {
+            handshake: SpaceTimers::from_journal(journal, loss_at),
+            ..RecoveryTimers::default()
+        };
+        let ack = |value| {
+            [AckRange {
+                smallest: value,
+                largest: value,
+            }]
+        };
+        assert_eq!(
+            next(timers(&sent, None), ProbePhase::Handshake, 0),
+            expected(Handshake, 80, Probe)
+        );
+        sent.apply_validated_ack(&ack(1), |_| {}).unwrap();
+        sent.apply_validated_ack(&ack(1), |_| panic!("duplicate ACK"))
+            .unwrap();
+        assert_eq!(
+            next(timers(&sent, None), ProbePhase::Handshake, 0),
+            expected(Handshake, 80, Probe)
+        );
+
+        let rtt = RttEstimator::new(ms(20));
+        let loss_at = sent.detect_losses(ms(25), rtt.loss_thresholds(ms(1)), |_, _| panic!());
+        let next_loss = next(timers(&sent, loss_at), ProbePhase::Handshake, 0).unwrap();
+        assert_eq!(next_loss.action, DetectLoss);
+        assert_eq!(next_loss.at, Duration::from_micros(32_500));
+        assert_eq!(
+            sent.detect_losses(next_loss.at, rtt.loss_thresholds(ms(1)), |p, _| assert_eq!(
+                p.number.get(),
+                0
+            )),
+            None
+        );
+        assert_eq!(sent.outstanding().len(), 1, "padding is still in flight");
+        assert_eq!(next(timers(&sent, None), ProbePhase::Handshake, 0), None);
+
+        sent.record_ack_eliciting_send(packet(3, 40)).unwrap();
+        assert_eq!(
+            next(timers(&sent, None), ProbePhase::Handshake, 0),
+            expected(Handshake, 100, Probe)
+        );
+        sent.apply_validated_ack(&ack(3), |_| {}).unwrap();
+        assert_eq!(next(timers(&sent, None), ProbePhase::Handshake, 0), None);
     }
 
     #[test]
