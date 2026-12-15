@@ -58,6 +58,12 @@ backoff model counts completed probe rounds and applies validated ACK and
 key-discard transitions; reading a deadline never advances it.
 See [RFC 9002 §6.1](https://www.rfc-editor.org/rfc/rfc9002#section-6.1).
 
+A portable path recovery coordinator applies valid ACK ranges to the selected
+space, takes an RTT sample from newly acknowledged metadata, updates backoff,
+and checks loss with the new estimate. The same loss entry point serves a
+time-threshold timer event. Authentication, path routing and timer scheduling
+are still driver responsibilities.
+
 Only a future connection driver will own handshake progression, stream
 lifecycle, loss recovery, pacing, path state and socket scheduling.
 
