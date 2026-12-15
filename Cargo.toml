@@ -15,4 +15,4 @@ rcgen = "0.14.10"
 quic-lattice-model = { path = "crates/quic-lattice-model", version = "0.1.0" }
 quic-lattice-platform = { path = "crates/quic-lattice-platform", version = "0.1.0" }
 quic-lattice-wire = { path = "crates/quic-lattice-wire", version = "0.1.0" }
-tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "d9150616070d9153f33a65c927a3e8505853e2c3", version = "0.1.0", default-features = false }
+tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "c3ad5c3ed48130bb28e7a34c98ed3955efb3a283", version = "0.1.0", default-features = false }
