@@ -333,31 +333,7 @@ impl SentPackets {
         ranges: impl Iterator<Item = AckRange> + Clone,
         mut on_acked: impl FnMut(SentPacket),
     ) -> Result<AckEvidence, ApplyAckError> {
-        let mut validation = ranges.clone();
-        let first = validation.next().ok_or(ApplyAckError::InvalidRanges)?;
-        if first.smallest > first.largest {
-            return Err(ApplyAckError::InvalidRanges);
-        }
-        let mut previous_smallest = first.smallest;
-        for range in validation {
-            if range.smallest > range.largest || previous_smallest <= range.largest {
-                return Err(ApplyAckError::InvalidRanges);
-            }
-            previous_smallest = range.smallest;
-        }
-        let highest = PacketNumber::new(first.largest)
-            .filter(|number| self.last_sent.is_some_and(|sent| *number <= sent.number))
-            .ok_or(ApplyAckError::BeyondLastSend)?;
-        if let Some(gaps) = &self.gaps
-            && !gaps.is_empty()
-            && ranges.clone().any(|range| {
-                let index = gaps.partition_point(|gap| gap.largest < range.smallest);
-                gaps.get(index)
-                    .is_some_and(|gap| gap.smallest <= range.largest)
-            })
-        {
-            return Err(ApplyAckError::AcknowledgesUnsent);
-        }
+        let highest = self.validate_ack(ranges.clone())?;
         self.largest_acked = self.largest_acked.max(Some(highest));
 
         let mut ranges = ranges.peekable();
@@ -382,6 +358,40 @@ impl SentPackets {
             !entry.acked
         });
         Ok(evidence)
+    }
+
+    /// Checks the complete range sequence and known send history without
+    /// retiring anything. This allows packet-wide preflight of multiple ACKs.
+    pub fn validate_ack(
+        &self,
+        mut ranges: impl Iterator<Item = AckRange> + Clone,
+    ) -> Result<PacketNumber, ApplyAckError> {
+        let mut validation = ranges.clone();
+        let first = validation.next().ok_or(ApplyAckError::InvalidRanges)?;
+        if first.smallest > first.largest {
+            return Err(ApplyAckError::InvalidRanges);
+        }
+        let mut previous_smallest = first.smallest;
+        for range in validation {
+            if range.smallest > range.largest || previous_smallest <= range.largest {
+                return Err(ApplyAckError::InvalidRanges);
+            }
+            previous_smallest = range.smallest;
+        }
+        let highest = PacketNumber::new(first.largest)
+            .filter(|number| self.last_sent.is_some_and(|sent| *number <= sent.number))
+            .ok_or(ApplyAckError::BeyondLastSend)?;
+        if let Some(gaps) = &self.gaps
+            && !gaps.is_empty()
+            && ranges.any(|range| {
+                let index = gaps.partition_point(|gap| gap.largest < range.smallest);
+                gaps.get(index)
+                    .is_some_and(|gap| gap.smallest <= range.largest)
+            })
+        {
+            return Err(ApplyAckError::AcknowledgesUnsent);
+        }
+        Ok(highest)
     }
 
     /// Removes packets newly classified as lost and reports them in send

@@ -1,9 +1,11 @@
 use core::fmt;
-use quic_lattice_model::{BufferedReceiveWindow, ReceiveWindowError, ReceiveWindowStorage};
+use quic_lattice_model::{
+    AckEvidence, BufferedReceiveWindow, ReceiveWindowError, ReceiveWindowStorage,
+};
 use quic_lattice_wire::{FrameError, FrameRef, V1PacketKind};
 use tls_lattice::rustls::quic::{Connection, Error, Space};
 
-use super::OpenedLongPacket;
+use super::{CryptoFlightAckError, CryptoSendFlight, OpenedLongPacket, SentCryptoLong};
 
 /// Failure feeding packet-verified CRYPTO bytes into the TLS provider.
 #[derive(Debug)]
@@ -14,6 +16,8 @@ pub enum CryptoReceiveError {
     UnexpectedFrame,
     /// A frame could not be decoded.
     Frame(FrameError),
+    /// Authenticated ACKs are not valid for the selected send flight.
+    Ack(CryptoFlightAckError),
     /// The fragment cannot be stored in this receive window.
     Window(ReceiveWindowError),
     /// TLS rejected the ordered handshake data.
@@ -26,6 +30,7 @@ impl fmt::Display for CryptoReceiveError {
             Self::WrongSpace => out.write_str("QUIC CRYPTO packet belongs to a different space"),
             Self::UnexpectedFrame => out.write_str("unexpected QUIC frame in CRYPTO receive path"),
             Self::Frame(err) => fmt::Display::fmt(err, out),
+            Self::Ack(err) => fmt::Display::fmt(err, out),
             Self::Window(err) => fmt::Display::fmt(err, out),
             Self::Tls(err) => fmt::Display::fmt(err, out),
         }
@@ -85,6 +90,26 @@ impl<S: ReceiveWindowStorage> BufferedRustlsCryptoReceive<S> {
             space,
             window,
         })
+    }
+
+    /// Processes a newly admitted packet with recovery for this space.
+    /// No invalid ACK may change the journal or reach the TLS receive window.
+    /// TLS/window errors after valid ACKs remain connection failures.
+    pub fn feed_with_recovery(
+        &mut self,
+        packet: &OpenedLongPacket<'_>,
+        tls: &mut Connection,
+        flight: &mut CryptoSendFlight,
+        on_acked: impl FnMut(SentCryptoLong),
+        on_evidence: impl FnMut(AckEvidence),
+    ) -> Result<usize, CryptoReceiveError> {
+        if packet.kind() != self.kind {
+            return Err(CryptoReceiveError::WrongSpace);
+        }
+        flight
+            .apply_packet_acks(packet, on_acked, on_evidence)
+            .map_err(CryptoReceiveError::Ack)?;
+        self.feed(packet, tls)
     }
 
     /// Processes this admitted packet and delivers contiguous handshake data.

@@ -44,6 +44,10 @@ in-flight slot but create neither a CRYPTO range nor a PTO obligation
 ([RFC 9000 §14.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1),
 [RFC 9002 §2](https://www.rfc-editor.org/rfc/rfc9002.html#section-2)).
 
+The long-packet receive adapter preflights every ACK against the exact send
+history before any ranges retire or CRYPTO reaches TLS. A malformed later
+frame or unsent number cannot partially acknowledge an earlier frame.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and

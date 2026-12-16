@@ -592,7 +592,11 @@ async fn receive_server_flight(
     );
     budget.receive_attributed(incoming.len as u64);
     flight
-        .apply_ack(frame.ranges(), |range| accepted += range.len)
+        .apply_packet_acks(
+            &plain,
+            |range| accepted += range.len,
+            |evidence| assert!(evidence.newly_acked_ack_eliciting),
+        )
         .unwrap();
     assert_eq!(accepted, crypto.len());
     assert_eq!(flight.last_ack_eliciting_send(), None);

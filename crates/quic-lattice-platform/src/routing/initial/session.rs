@@ -1,5 +1,5 @@
 use core::fmt;
-use quic_lattice_model::{AckHistory, ReceiveWindowStorage};
+use quic_lattice_model::{AckEvidence, AckHistory, ReceiveWindowStorage};
 use quic_lattice_wire::V1PacketKind;
 use tls_lattice::rustls::{
     RustlsServer,
@@ -7,8 +7,8 @@ use tls_lattice::rustls::{
 };
 
 use crate::packet::{
-    BufferedRustlsCryptoReceive, CryptoReceiveError, OpenLongPacketError, OpenedLongPacket,
-    ReceivedLongPacket, RustlsPacketOpener, V1LongPacketMut,
+    BufferedRustlsCryptoReceive, CryptoReceiveError, CryptoSendFlight, OpenLongPacketError,
+    OpenedLongPacket, ReceivedLongPacket, RustlsPacketOpener, SentCryptoLong, V1LongPacketMut,
 };
 
 use super::{OpenedClientInitial, PendingInitial};
@@ -237,6 +237,7 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
             &mut self.receive,
             &mut self.tls,
             &mut self.failed,
+            BufferedRustlsCryptoReceive::feed,
         )
     }
 
@@ -265,6 +266,41 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
             receive,
             &mut self.tls,
             &mut self.failed,
+            BufferedRustlsCryptoReceive::feed,
+        )
+    }
+
+    /// Receive authenticated Handshake CRYPTO and ACKs on the same live TLS
+    /// session. Caller enforces the same issued-CID and path policy as
+    /// [Self::receive_handshake]. Duplicates do not retire data twice.
+    pub fn receive_handshake_with_recovery<'packet, H: ReceiveWindowStorage, const ACKS: usize>(
+        &mut self,
+        packet: V1LongPacketMut<'packet>,
+        (keys, history, receive): (
+            &Keys,
+            &mut AckHistory<ACKS>,
+            &mut BufferedRustlsCryptoReceive<H>,
+        ),
+        flight: &mut CryptoSendFlight,
+        on_acked: impl FnMut(SentCryptoLong),
+        on_evidence: impl FnMut(AckEvidence),
+    ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
+        if self.failed {
+            return Err(PendingInitialTlsError::Failed);
+        }
+        if packet.kind() != V1PacketKind::Handshake || receive.space() != Space::Handshake {
+            return Err(PendingInitialTlsError::WrongSpace);
+        }
+        receive_tls_packet(
+            packet,
+            keys,
+            history,
+            receive,
+            &mut self.tls,
+            &mut self.failed,
+            |receive, packet, tls| {
+                receive.feed_with_recovery(packet, tls, flight, on_acked, on_evidence)
+            },
         )
     }
 
@@ -282,12 +318,17 @@ fn receive_tls_packet<'packet, S: ReceiveWindowStorage, const ACKS: usize>(
     receive: &mut BufferedRustlsCryptoReceive<S>,
     tls: &mut Connection,
     failed: &mut bool,
+    feed: impl FnOnce(
+        &mut BufferedRustlsCryptoReceive<S>,
+        &OpenedLongPacket<'_>,
+        &mut Connection,
+    ) -> Result<usize, CryptoReceiveError>,
 ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
     let packet = packet
         .receive(history, &RustlsPacketOpener(&keys.remote))
         .map_err(PendingInitialTlsError::Packet)?;
     let delivered = match &packet {
-        ReceivedLongPacket::New(plain) => receive.feed(plain, tls).map_err(|error| {
+        ReceivedLongPacket::New(plain) => feed(receive, plain, tls).map_err(|error| {
             *failed = true;
             PendingInitialTlsError::Receive(error)
         })?,

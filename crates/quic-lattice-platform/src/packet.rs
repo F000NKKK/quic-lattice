@@ -17,7 +17,7 @@ pub use ack_long::{
 };
 
 mod crypto_flight;
-pub use crypto_flight::{CryptoSendFlight, RecoverableCryptoLong};
+pub use crypto_flight::{CryptoFlightAckError, CryptoSendFlight, RecoverableCryptoLong};
 
 mod crypto_send;
 pub use crypto_send::{

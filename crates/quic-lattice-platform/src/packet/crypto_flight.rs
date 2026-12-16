@@ -1,18 +1,44 @@
-use core::time::Duration;
+use core::{fmt, time::Duration};
 
 use quic_lattice_model::{
     AckEvidence, AckRange, ApplyAckError, LossAssessment, LossThresholds, PacketNumber,
     PacketNumberWidth, PacketNumbers, PathAmplification, RecordSendError, SentPacket,
     SentPacketReservation, SentPackets, VarInt,
 };
-use quic_lattice_wire::{AckFrameEncoder, V1LongPrefix, V1PacketKind};
+use quic_lattice_wire::{AckFrameEncoder, FrameError, FrameRef, V1LongPrefix, V1PacketKind};
 
 use super::{
     CryptoLongPacketError, HandshakeAckError, InitialAckSender, LongAckPacketError,
-    LongPacketSealing, SentCryptoLong, TrackedCryptoLong, TrackedCryptoLongError,
+    LongPacketSealing, OpenedLongPacket, SentCryptoLong, TrackedCryptoLong, TrackedCryptoLongError,
     TrackedHandshakeAck, TrackedLongAck, seal_handshake_ack_v1_long, seal_initial_ack_v1_long,
     seal_tracked_crypto_v1_long,
 };
+
+/// A protected long packet cannot acknowledge this flight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CryptoFlightAckError {
+    /// Packet and retained sends are in distinct packet number spaces.
+    WrongSpace,
+    /// An encoded frame is malformed.
+    Frame(FrameError),
+    /// The CRYPTO receive path does not process this frame.
+    UnexpectedFrame,
+    /// A frame acknowledges a number this flight did not send.
+    Ack(ApplyAckError),
+}
+
+impl fmt::Display for CryptoFlightAckError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongSpace => out.write_str("QUIC ACK belongs to a different flight"),
+            Self::Frame(error) => fmt::Display::fmt(error, out),
+            Self::UnexpectedFrame => out.write_str("unexpected frame in QUIC CRYPTO flight"),
+            Self::Ack(error) => write!(out, "QUIC flight refused ACK: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CryptoFlightAckError {}
 
 /// Exact send and CRYPTO range history for one Initial or Handshake space.
 ///
@@ -159,6 +185,53 @@ impl CryptoSendFlight {
         Ok(evidence)
     }
 
+    /// Apply ACKs from one authenticated, newly admitted long packet.
+    ///
+    /// Driver must reject duplicates before calling. The complete payload's
+    /// frame types, encoding and all ACK ranges are checked without mutation
+    /// before the first range or RTT notification. CRYPTO delivery is separate.
+    pub fn apply_packet_acks(
+        &mut self,
+        packet: &OpenedLongPacket<'_>,
+        mut on_acked: impl FnMut(SentCryptoLong),
+        mut on_evidence: impl FnMut(AckEvidence),
+    ) -> Result<(), CryptoFlightAckError> {
+        if packet.kind() != self.space {
+            return Err(CryptoFlightAckError::WrongSpace);
+        }
+        let mut bytes = packet.payload();
+        let mut saw_ack = false;
+        while !bytes.is_empty() {
+            let (frame, remaining) = FrameRef::parse(bytes).map_err(CryptoFlightAckError::Frame)?;
+            match frame {
+                FrameRef::Ack(ack) => {
+                    self.sent
+                        .validate_ack(ack.ranges())
+                        .map_err(CryptoFlightAckError::Ack)?;
+                    saw_ack = true;
+                }
+                FrameRef::Crypto { .. } | FrameRef::Ping | FrameRef::Padding { .. } => {}
+                _ => return Err(CryptoFlightAckError::UnexpectedFrame),
+            }
+            bytes = remaining;
+        }
+        if saw_ack {
+            bytes = packet.payload();
+            while !bytes.is_empty() {
+                let (frame, remaining) =
+                    FrameRef::parse(bytes).expect("preflighted immutable packet");
+                if let FrameRef::Ack(ack) = frame {
+                    let evidence = self
+                        .apply_ack(ack.ranges(), &mut on_acked)
+                        .expect("ACK admission only depends on the unchanged send history");
+                    on_evidence(evidence);
+                }
+                bytes = remaining;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove newly lost sends and report their exact CRYPTO ranges in send
     /// order, so the driver can select the retained bytes for a new number.
     pub fn detect_losses(
@@ -292,6 +365,82 @@ mod tests {
             smallest: first,
             largest: last,
         }
+    }
+
+    #[test]
+    fn preflights_every_ack_and_frame_before_retiring_a_range() {
+        let prefix = V1LongPrefix::new(V1PacketKind::Handshake, b"server", b"client", &[]).unwrap();
+        let mut flight = CryptoSendFlight::handshake(1, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut budget = PathAmplification::unvalidated();
+        budget.receive_attributed(800);
+        let mut output = [0; 1200];
+        let probe = Probe::default();
+        let prior = flight
+            .seal(
+                &prefix,
+                PacketNumberWidth::Two,
+                (VarInt::ZERO, b"abcd"),
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        let only_valid = [2, 0, 0, 0, 0];
+        let valid_then_unsent = [2, 0, 0, 0, 0, 2, 1, 0, 0, 0];
+        let valid_then_truncated = [2, 0, 0, 0, 0, 2];
+        let valid_then_illegal = [2, 0, 0, 0, 0, 0x1e];
+        let packet = |kind, payload| OpenedLongPacket {
+            kind,
+            number: PacketNumber::new(0).unwrap(),
+            header: &[],
+            payload,
+        };
+        for (incoming, expected) in [
+            (
+                packet(V1PacketKind::Initial, &only_valid),
+                CryptoFlightAckError::WrongSpace,
+            ),
+            (
+                packet(V1PacketKind::Handshake, &valid_then_unsent),
+                CryptoFlightAckError::Ack(ApplyAckError::BeyondLastSend),
+            ),
+            (
+                packet(V1PacketKind::Handshake, &valid_then_truncated),
+                CryptoFlightAckError::Frame(FrameError::Truncated),
+            ),
+            (
+                packet(V1PacketKind::Handshake, &valid_then_illegal),
+                CryptoFlightAckError::UnexpectedFrame,
+            ),
+        ] {
+            assert_eq!(
+                flight.apply_packet_acks(&incoming, |_| unreachable!(), |_| unreachable!()),
+                Err(expected)
+            );
+            assert_eq!(flight.ranges, [prior], "no partial range retirement");
+            assert_eq!(
+                flight.sent.largest_acked(),
+                None,
+                "no partial ACK watermark"
+            );
+        }
+        let repeated = [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0];
+        let mut acked = Vec::new();
+        let mut reported = Vec::new();
+        flight
+            .apply_packet_acks(
+                &packet(V1PacketKind::Handshake, &repeated),
+                |range| acked.push(range),
+                |evidence| reported.push(evidence),
+            )
+            .unwrap();
+        assert_eq!(acked, [prior]);
+        assert_eq!(reported.len(), 2);
+        assert!(reported[0].newly_acked_ack_eliciting);
+        assert_eq!(reported[1], AckEvidence::default());
+        assert_eq!(flight.sent.largest_acked().unwrap().get(), 0);
     }
 
     #[test]
