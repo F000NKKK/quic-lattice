@@ -19,6 +19,10 @@ mod stream_receive;
 pub use stream_receive::{StreamReceive, StreamReceiveError};
 mod receive_window;
 pub use receive_window::{ReceiveWindow, ReceiveWindowError};
+mod peer_connection_ids;
+pub use peer_connection_ids::{
+    PeerConnectionId, PeerConnectionIdError, PeerConnectionIds, V1_MAX_CONNECTION_ID_LEN,
+};
 mod packet_number;
 pub use packet_number::{PacketNumber, PacketNumberError, PacketNumberWidth, PacketNumbers};
 mod loss_threshold;

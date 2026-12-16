@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use quic_lattice_model::{
     AckHistory, ConnectionReceive, PacketNumber, PacketNumberWidth, PathAmplification,
-    PathChallenges, PathProof, PathSelection, PathSwitch, StreamId, VarInt,
+    PathChallenges, PathProof, PathSelection, PathSwitch, PeerConnectionIds, StreamId, VarInt,
 };
 use quic_lattice_platform::packet::{
     LongPacketSealing, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer, ShortHeader,
@@ -95,8 +95,8 @@ pub(super) async fn exchange(
     let mut client_history = AckHistory::<4>::new();
     let mut server_history = AckHistory::<4>::new();
     let one = VarInt::new(1).unwrap();
-    // Advertise spare IDs on the original authenticated route. The fixture
-    // retains only the checked identifier across reuse of the receive buffer.
+    // Advertise spare IDs on the original authenticated route, and retain
+    // only the checked ID and reset token in bounded connection state.
     let server_reset = [0x51; 16];
     let server_offer = NewConnectionId::new(one, VarInt::ZERO, b"server01", &server_reset).unwrap();
     let from_server = exchange_id(
@@ -111,8 +111,18 @@ pub(super) async fn exchange(
     let ConnectionIdFrame::New(from_server) = from_server else {
         unreachable!()
     };
-    let server_id: [u8; 8] = from_server.connection_id().try_into().unwrap();
-    let server_cid = &server_id;
+    let mut server_ids = PeerConnectionIds::<_, 2>::new(old_route, server.source, None).unwrap();
+    assert_eq!(
+        server_ids.receive(
+            from_server.sequence(),
+            from_server.retire_prior_to(),
+            from_server.connection_id(),
+            from_server.reset_token(),
+            &mut [],
+        ),
+        Ok(0)
+    );
+    let server_cid = server_ids.bind(route).unwrap().connection_id();
 
     let client_reset = [0x43; 16];
     let client_offer = NewConnectionId::new(one, VarInt::ZERO, b"client01", &client_reset).unwrap();
@@ -128,8 +138,19 @@ pub(super) async fn exchange(
     let ConnectionIdFrame::New(from_client) = from_client else {
         unreachable!()
     };
-    let client_id: [u8; 8] = from_client.connection_id().try_into().unwrap();
-    let client_cid = &client_id;
+    let mut client_ids =
+        PeerConnectionIds::<_, 2>::new((old_route.1, old_route.0), client.source, None).unwrap();
+    assert_eq!(
+        client_ids.receive(
+            from_client.sequence(),
+            from_client.retire_prior_to(),
+            from_client.connection_id(),
+            from_client.reset_token(),
+            &mut [],
+        ),
+        Ok(0)
+    );
+    let client_cid = client_ids.bind((route.1, route.0)).unwrap().connection_id();
     assert_ne!(server.source, server_cid);
     assert_ne!(client.source, client_cid);
     let mut selection = PathSelection::new(old_route);
@@ -287,12 +308,47 @@ pub(super) async fn exchange(
     assert_eq!(stream.stream(id).unwrap().front(), b"abcd");
     assert!(stream.consume(id, 4));
     assert!(stream.stream(id).unwrap().is_finished());
-    let retired = ConnectionIdFrame::Retire(VarInt::ZERO);
+    // The peer retires sequence zero via a new advertisement on the selected
+    // path. The full table admits the replacement, not a third active ID.
+    let replacement_token = [0x52; 16];
+    let replacement = NewConnectionId::new(
+        VarInt::new(2).unwrap(),
+        one,
+        b"server02",
+        &replacement_token,
+    )
+    .unwrap();
+    let updated = exchange_id(
+        (server, client),
+        (rx, tx),
+        (&mut input, &mut output),
+        (client_cid, 2, ConnectionIdFrame::New(replacement)),
+        &mut client_history,
+    )
+    .await;
+    let ConnectionIdFrame::New(updated) = updated else {
+        panic!("expected replacement")
+    };
+    let mut retire_out = [VarInt::new(99).unwrap(); 1];
+    let count = server_ids
+        .receive(
+            updated.sequence(),
+            updated.retire_prior_to(),
+            updated.connection_id(),
+            updated.reset_token(),
+            &mut retire_out,
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(retire_out[0], VarInt::ZERO);
+    let server_cid = server_ids.bind(route).unwrap();
+    assert_eq!(server_cid.sequence(), one);
+    let retired = ConnectionIdFrame::Retire(retire_out[0]);
     let received = exchange_id(
         (client, server),
         (tx, rx),
         (&mut input, &mut output),
-        (server_cid, 4, retired),
+        (server_cid.connection_id(), 4, retired),
         &mut server_history,
     )
     .await;

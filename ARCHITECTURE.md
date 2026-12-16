@@ -55,6 +55,13 @@ with the ordering of its sequence and retirement fields. The driver owns the
 bounded set of live IDs, uniqueness/retirement policy, and socket lookup.
 See [RFC 9000 §§19.15–19.16](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.15).
 
+The model's bounded table also retains peer-issued outbound IDs and binds
+an ID to one driver-supplied path. It checks the post-retirement active
+count before changing the table and reports retirement notices into storage
+provided by the driver. Once a sequence is below the accepted watermark,
+reordered advertisements cannot restore it. Local ID issuance and routing
+lookup remain separate.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

@@ -43,8 +43,7 @@ pub use frame::{FrameError, FrameRef};
 pub const VERSION_NEGOTIATION: u32 = 0;
 /// QUIC version 1.
 pub const VERSION_1: u32 = 1;
-/// QUIC v1's limit for connection IDs (RFC 9000 §§5.1, 17.2).
-pub const V1_MAX_CONNECTION_ID_LEN: usize = 20;
+pub use quic_lattice_model::V1_MAX_CONNECTION_ID_LEN;
 
 /// An invariant prefix or version-list validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
