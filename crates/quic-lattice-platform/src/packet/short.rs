@@ -5,6 +5,9 @@ use quic_lattice_wire::{HeaderError, ShortHeaderRef, V1_MAX_CONNECTION_ID_LEN};
 mod ack;
 mod dispatch;
 mod owned;
+pub use owned::{
+    RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,
+};
 mod stream;
 pub use dispatch::{OwnedPeerClose, ShortDispatch};
 pub use owned::{OwnedShortAdmission, OwnedShortError, OwnedShortPacket, receive_v1_short_owned};
@@ -229,13 +232,29 @@ fn verify_v1_short<'a, P: LongPacketProtection, const N: usize>(
     if header.destination_id() != destination {
         return Err(ReceiveShortPacketError::Destination);
     }
+    verify_routed_v1_short(
+        datagram,
+        destination.len(),
+        history,
+        expected_phase,
+        protection,
+    )
+}
+
+fn verify_routed_v1_short<'a, P: LongPacketProtection, const N: usize>(
+    datagram: &'a mut [u8],
+    destination_len: usize,
+    history: &AckHistory<N>,
+    expected_phase: bool,
+    protection: &P,
+) -> Result<OpenedShortPacket<'a>, ReceiveShortPacketError<P::Error>> {
     let largest = history
         .ranges()
         .first()
         .and_then(|range| PacketNumber::new(range.largest));
     open_short_checked(
         datagram,
-        destination.len(),
+        destination_len,
         largest,
         expected_phase,
         protection,

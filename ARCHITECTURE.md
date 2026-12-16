@@ -179,6 +179,15 @@ flow-control values from a borrowed TLS
 transport-parameter block. The caller must authenticate TLS and validate the other
 transport parameters before applying peer limits.
 
+For a UDP datagram containing only a short packet, the owned receive path
+selects a known route and then obtains path authorization, keys and the ACK
+history from the caller together. It parses the cleartext destination ID only
+once and admits authenticated plaintext in the same Materia lease. Unknown
+routes and paths refused by policy do not reach cryptography. This entry point
+does not create sessions, handle a coalesced long-header datagram, or schedule
+the connection driver.
+
+
 ## Executable workspace boundaries
 
 The four-crate graph is checked by [scripts/check_architecture.py](scripts/check_architecture.py).

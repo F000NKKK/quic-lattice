@@ -1,4 +1,9 @@
-use std::time::{Duration, Instant};
+use std::{
+    alloc::Layout,
+    time::{Duration, Instant},
+};
+
+use mem_materia::native::{PoolError, SlabPool};
 
 use quic_lattice_model::{
     AckHistory, ConnectionReceive, LocalConnectionIds, PacketNumber, PacketNumberWidth,
@@ -9,7 +14,9 @@ use quic_lattice_platform::packet::{
     LongPacketSealing, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer, ShortHeader,
     StreamChunk, receive_v1_short, seal_v1_short_in_place,
 };
-use quic_lattice_platform::routing::route_existing_v1;
+use quic_lattice_platform::routing::{
+    RoutedShortAdmission, ShortReceiveContext, receive_routed_v1_short_owned,
+};
 use quic_lattice_wire::{
     ConnectionIdFrame, FrameRef, NewConnectionId, PathProbe, StreamFrameEncoder,
 };
@@ -88,6 +95,8 @@ pub(super) async fn exchange(
     rx: &impl UdpSocket,
 ) {
     let (mut output, mut input) = ([0; DATAGRAM_SIZE], [0; DATAGRAM_SIZE]);
+    let stream_pool =
+        SlabPool::new(Layout::from_size_align(DATAGRAM_SIZE, 64).unwrap(), 1).unwrap();
     // Fixed only for a deterministic fixture, never a production token source.
     let token = b"probe123";
     let epoch = Instant::now();
@@ -173,7 +182,7 @@ pub(super) async fn exchange(
     exchange_stream(
         (client, server),
         (tx, old_rx),
-        (&mut input, &mut output),
+        (&stream_pool, &mut output),
         (
             server.source,
             1,
@@ -299,7 +308,7 @@ pub(super) async fn exchange(
     exchange_stream(
         (client, server),
         (tx, rx),
-        (&mut input, &mut output),
+        (&stream_pool, &mut output),
         (
             server_cid,
             3,
@@ -371,7 +380,7 @@ pub(super) async fn exchange(
 async fn exchange_stream(
     (sender, receiver): (&Peer<'_>, &Peer<'_>),
     (tx, rx): (&impl UdpSocket, &impl UdpSocket),
-    (input, output): (&mut [u8], &mut [u8]),
+    (pool, output): (&SlabPool, &mut [u8]),
     (destination, number, chunk): (&[u8], u64, StreamChunk<'_>),
     routes: &LocalConnectionIds<u8, 8>,
     history: &mut AckHistory<4>,
@@ -395,26 +404,43 @@ async fn exchange_stream(
     tx.send_to(&output[..len], rx.local_addr().unwrap())
         .await
         .unwrap();
-    let read = rx.recv_from(input).await.unwrap();
+    use async_lattice::io::OwnedBuffer;
+    use quic_lattice_platform::packet::OwnedShortAdmission;
+
+    let mut lease = pool.try_acquire().unwrap();
+    let original = lease.as_ref().as_ptr();
+    let read = rx.recv_from(lease.as_mut()).await.unwrap();
     assert_eq!(
         (read.peer, read.truncated, read.len),
         (tx.local_addr().unwrap(), false, len)
     );
-    assert_eq!(
-        route_existing_v1(routes, &input[..read.len], read.truncated),
-        Ok(Some(&1)),
-        "both issued destination IDs route to the same connection"
-    );
-    let ReceivedShortPacket::New(packet) = receive_v1_short(
-        &mut input[..read.len],
-        destination,
-        history,
-        false,
-        &RustlsPacketOpener(&receiver.application.as_ref().unwrap().remote),
-    )
-    .unwrap() else {
-        panic!("expected application packet")
+    let mut datagram = OwnedBuffer::new(lease);
+    datagram.retain(0..read.len).unwrap();
+    let open = RustlsPacketOpener(&receiver.application.as_ref().unwrap().remote);
+    let Some(RoutedShortAdmission {
+        route,
+        admission: OwnedShortAdmission::New(packet),
+    }) = receive_routed_v1_short_owned(routes, datagram, read.truncated, |route| {
+        assert_eq!(
+            route, &1,
+            "both issued destination IDs select the same state"
+        );
+        Some(ShortReceiveContext {
+            history,
+            expected_phase: false,
+            protection: &open,
+        })
+    })
+    .unwrap()
+    else {
+        panic!("expected application packet on the selected connection")
     };
+    assert_eq!(route, &1);
+    assert_eq!(
+        packet.payload().as_ptr(),
+        original.wrapping_add(header.payload_offset())
+    );
+    assert!(matches!(pool.try_acquire(), Err(PoolError::Exhausted)));
     assert_eq!(packet.number().get(), number);
     let (
         FrameRef::Stream {
@@ -434,6 +460,8 @@ async fn exchange_stream(
         (chunk.id, chunk.offset, chunk.data, chunk.fin)
     );
     assert_eq!(stream.receive(id, offset, data, fin).unwrap(), data.len());
+    drop(packet);
+    assert_eq!(pool.try_acquire().unwrap().as_ref().as_ptr(), original);
 }
 
 async fn exchange_id<'a>(

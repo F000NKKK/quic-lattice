@@ -1,11 +1,15 @@
 //! Keep authenticated 1-RTT bytes in the original Materia storage owner.
 
-use core::fmt;
+use core::{fmt, ops::Range};
 
 use async_lattice::io::OwnedBuffer;
-use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber};
+use quic_lattice_model::{AckAdmission, AckHistory, LocalConnectionIds, PacketNumber};
+use quic_lattice_wire::{HeaderError, ShortHeaderRef};
 
-use super::{LongPacketProtection, ReceiveShortPacketError, verify_v1_short};
+use super::{
+    LongPacketProtection, OpenedShortPacket, ReceiveShortPacketError, verify_routed_v1_short,
+    verify_v1_short,
+};
 
 /// An authenticated, newly admitted 1-RTT plaintext in its original owner.
 #[derive(Debug)]
@@ -93,33 +97,141 @@ pub fn receive_v1_short_owned<
     let base = input.as_ptr().addr();
     let packet = verify_v1_short(input, destination, history, expected_phase, protection)
         .map_err(OwnedShortError::Verification)?;
-    let number = packet.number();
-    let spin = packet.spin();
-    let data = packet.payload();
-    let start = data
-        .as_ptr()
-        .addr()
-        .checked_sub(base)
-        .ok_or(OwnedShortError::PlaintextOutsideOwner)?;
-    if start < packet.header_len {
-        return Err(OwnedShortError::PlaintextOutsideOwner);
-    }
-    let end = start
-        .checked_add(data.len())
-        .ok_or(OwnedShortError::PlaintextOutsideOwner)?;
-    datagram
-        .retain(start..end)
-        .map_err(|_| OwnedShortError::PlaintextOutsideOwner)?;
+    let plaintext = OwnedPlaintext::checked(packet, base)?;
+    plaintext.admit(datagram, history)
+}
 
-    Ok(match history.record(number) {
-        AckAdmission::New => OwnedShortAdmission::New(OwnedShortPacket {
-            number,
-            spin,
-            plaintext: datagram,
-        }),
-        AckAdmission::Duplicate => OwnedShortAdmission::Duplicate,
-        AckAdmission::TooOld => OwnedShortAdmission::TooOld,
-    })
+/// Per-connection 1-RTT settings selected after route and path policy.
+pub struct ShortReceiveContext<'a, P, const N: usize> {
+    /// Receive history for the selected connection and application space.
+    pub history: &'a mut AckHistory<N>,
+    /// Current key phase for this receive attempt.
+    pub expected_phase: bool,
+    /// Remote-direction packet protection for that phase and connection.
+    pub protection: &'a P,
+}
+
+/// Why an existing-connection short datagram could not be opened.
+#[derive(Debug)]
+pub enum RoutedShortError<E> {
+    /// The transport truncated the datagram, or its short prefix was invalid.
+    Header(HeaderError),
+    /// Protection or owned-range validation failed after selecting a route.
+    Receive(OwnedShortError<E>),
+}
+
+impl<E: fmt::Display> fmt::Display for RoutedShortError<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Header(error) => fmt::Display::fmt(error, out),
+            Self::Receive(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for RoutedShortError<E> {}
+
+/// A short packet outcome associated with the existing connection selected for it.
+#[derive(Debug)]
+pub struct RoutedShortAdmission<'a, T, B> {
+    /// Handle selected by the local destination-ID table.
+    pub route: &'a T,
+    /// Authentication and packet-number admission for that route.
+    pub admission: OwnedShortAdmission<B>,
+}
+
+/// Routes and authenticates a short-only datagram in its existing owner.
+/// The cleartext destination ID is parsed once. The caller selects path
+/// policy, keys and history together via `select`, before any decryption.
+/// A miss, policy refusal, or error drops the input owner. Only an authenticated
+/// new packet exposes plaintext. The endpoint still owns key updates and
+/// stateless-reset policy; coalesced long packets use the long-header path.
+pub fn receive_routed_v1_short_owned<
+    'r,
+    's,
+    T,
+    P: LongPacketProtection + 's,
+    B: AsRef<[u8]> + AsMut<[u8]>,
+    const WIDTH: usize,
+    const N: usize,
+>(
+    routes: &'r LocalConnectionIds<T, WIDTH>,
+    mut datagram: OwnedBuffer<B>,
+    truncated: bool,
+    select: impl FnOnce(&'r T) -> Option<ShortReceiveContext<'s, P, N>>,
+) -> Result<Option<RoutedShortAdmission<'r, T, B>>, RoutedShortError<P::Error>> {
+    if truncated {
+        return Err(RoutedShortError::Header(HeaderError::Truncated));
+    }
+    let input = datagram.as_mut();
+    let prefix = ShortHeaderRef::parse_v1(input, WIDTH).map_err(RoutedShortError::Header)?;
+    let Some(route) = routes.lookup(prefix.destination_id()) else {
+        return Ok(None);
+    };
+    let Some(context) = select(route) else {
+        return Ok(None);
+    };
+    let base = input.as_ptr().addr();
+    let opened = verify_routed_v1_short(
+        input,
+        WIDTH,
+        context.history,
+        context.expected_phase,
+        context.protection,
+    )
+    .map_err(|error| RoutedShortError::Receive(OwnedShortError::Verification(error)))?;
+    let plaintext = OwnedPlaintext::checked(opened, base).map_err(RoutedShortError::Receive)?;
+    let admission = plaintext
+        .admit(datagram, context.history)
+        .map_err(RoutedShortError::Receive)?;
+    Ok(Some(RoutedShortAdmission { route, admission }))
+}
+
+struct OwnedPlaintext {
+    number: PacketNumber,
+    spin: bool,
+    range: Range<usize>,
+}
+
+impl OwnedPlaintext {
+    fn checked<E>(packet: OpenedShortPacket<'_>, base: usize) -> Result<Self, OwnedShortError<E>> {
+        let data = packet.payload();
+        let start = data
+            .as_ptr()
+            .addr()
+            .checked_sub(base)
+            .ok_or(OwnedShortError::PlaintextOutsideOwner)?;
+        if start < packet.header_len {
+            return Err(OwnedShortError::PlaintextOutsideOwner);
+        }
+        let end = start
+            .checked_add(data.len())
+            .ok_or(OwnedShortError::PlaintextOutsideOwner)?;
+        Ok(Self {
+            number: packet.number(),
+            spin: packet.spin(),
+            range: start..end,
+        })
+    }
+
+    fn admit<B: AsRef<[u8]>, E, const N: usize>(
+        self,
+        mut datagram: OwnedBuffer<B>,
+        history: &mut AckHistory<N>,
+    ) -> Result<OwnedShortAdmission<B>, OwnedShortError<E>> {
+        datagram
+            .retain(self.range)
+            .map_err(|_| OwnedShortError::PlaintextOutsideOwner)?;
+        Ok(match history.record(self.number) {
+            AckAdmission::New => OwnedShortAdmission::New(OwnedShortPacket {
+                number: self.number,
+                spin: self.spin,
+                plaintext: datagram,
+            }),
+            AckAdmission::Duplicate => OwnedShortAdmission::Duplicate,
+            AckAdmission::TooOld => OwnedShortAdmission::TooOld,
+        })
+    }
 }
 
 #[cfg(test)]

@@ -3,6 +3,10 @@
 use quic_lattice_model::LocalConnectionIds;
 use quic_lattice_wire::{HeaderError, LongHeaderRef, ShortHeaderRef};
 
+pub use crate::packet::short::{
+    RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,
+};
+
 /// Reads the first v1 packet's destination ID and borrows its route handle.
 ///
 /// A miss never allocates a connection. Pass the transport's truncation flag

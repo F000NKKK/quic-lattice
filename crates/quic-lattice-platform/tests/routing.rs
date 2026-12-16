@@ -73,3 +73,82 @@ fn rejects_truncated_datagrams_and_does_not_route_version_negotiation() {
         Err(LocalConnectionIdError::Length)
     ));
 }
+
+#[test]
+fn owned_short_routing_releases_unselected_owners_without_touching_keys() {
+    use std::{alloc::Layout, io};
+
+    use async_lattice::io::OwnedBuffer;
+    use mem_materia::native::SlabPool;
+    use quic_lattice_model::PacketNumber;
+    use quic_lattice_platform::{
+        packet::LongPacketProtection,
+        routing::{RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned},
+    };
+
+    struct NeverOpen;
+    impl LongPacketProtection for NeverOpen {
+        type Error = io::Error;
+
+        fn sample_len(&self) -> usize {
+            panic!("unselected packet must not touch the crypto provider")
+        }
+
+        fn unprotect_header(
+            &self,
+            _: &[u8],
+            _: &mut u8,
+            _: &mut [u8; 4],
+        ) -> Result<(), Self::Error> {
+            unreachable!()
+        }
+
+        fn open_payload<'b>(
+            &self,
+            _: PacketNumber,
+            _: &[u8],
+            _: &'b mut [u8],
+        ) -> Result<&'b [u8], Self::Error> {
+            unreachable!()
+        }
+    }
+
+    let pool = SlabPool::new(Layout::from_size_align(64, 64).unwrap(), 1).unwrap();
+    let mut routes = LocalConnectionIds::<_, 4>::new(1).unwrap();
+    routes.register(*b"abcd", 10).unwrap();
+    let mut selected = 0;
+    for (bytes, truncated, should_select) in [
+        (b"\x40abcd\xaa".as_slice(), true, false),
+        (b"\x40abc", false, false),
+        (b"\x40none\xaa", false, false),
+        (b"\x40abcd\xaa", false, true),
+    ] {
+        let mut lease = pool.try_acquire().unwrap();
+        let base = lease.as_ref().as_ptr();
+        lease.as_mut()[..bytes.len()].copy_from_slice(bytes);
+        let mut datagram = OwnedBuffer::new(lease);
+        datagram.retain(0..bytes.len()).unwrap();
+        let result = receive_routed_v1_short_owned(
+            &routes,
+            datagram,
+            truncated,
+            |route| -> Option<ShortReceiveContext<'_, NeverOpen, 4>> {
+                assert!(should_select);
+                assert_eq!(*route, 10);
+                selected += 1;
+                None
+            },
+        );
+        if truncated || bytes.len() < 5 {
+            assert!(matches!(
+                result,
+                Err(RoutedShortError::Header(HeaderError::Truncated))
+            ));
+        } else {
+            assert!(matches!(result, Ok(None)));
+        }
+        let reclaimed = pool.try_acquire().unwrap();
+        assert_eq!(reclaimed.as_ref().as_ptr(), base);
+    }
+    assert_eq!(selected, 1);
+}
