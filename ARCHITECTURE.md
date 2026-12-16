@@ -74,6 +74,11 @@ its original bytes until their ACKs or retirement. Its retry entry only
 borrows the already submitted prefix and uses the loss receipt to select
 the original range. It never advances the first-transmission cursor.
 
+The route feeds authenticated ACK callbacks into its batch. Only distinct
+submitted bytes count toward release, including out-of-order ACKs and
+overlapping retries. The batch also retains any untaken key change.
+Partial ACKs use a lazy bitmap bounded by one bit per retained byte, rounded up to a whole byte.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and

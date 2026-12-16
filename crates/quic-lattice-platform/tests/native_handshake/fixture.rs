@@ -10,7 +10,8 @@ use mem_materia::native::{PoolError, SlabPool};
 use quic_lattice_model::LocalConnectionIds;
 use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWidth, VarInt};
 use quic_lattice_platform::packet::{
-    ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer, seal_v1_long,
+    ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
+    SentCryptoLong, seal_v1_long,
 };
 use quic_lattice_platform::routing::{
     InitialDatagram, InitialHandshakeSlots, InitialPath, OriginalInitialRoutes, PendingInitial,
@@ -435,6 +436,7 @@ type IssuedAckRoute<'a> = dyn FnMut(
         &mut [u8],
         &mut AckHistory<8>,
         &mut quic_lattice_platform::packet::CryptoSendFlight,
+        &mut dyn FnMut(SentCryptoLong),
     ) -> usize
     + 'a;
 
@@ -453,7 +455,7 @@ async fn receive_server_flight(
 ) {
     use quic_lattice_model::{LossAssessment, LossThresholds, PacketNumberSpace, PacketNumbers};
     use quic_lattice_platform::packet::{
-        CryptoLongPacketError, CryptoSendFlight, SentCryptoLong, TrackedCryptoLongError,
+        CryptoLongPacketError, CryptoSendFlight, TrackedCryptoLongError,
     };
 
     let kind = match flight_bytes.space() {
@@ -624,11 +626,13 @@ async fn receive_server_flight(
                 kind,
                 receive,
                 &ack,
-                (&mut flight, budget, reply, route_ack)
+                (&mut flight, budget, reply, route_ack),
+                &mut |range| assert!(flight_bytes.record_ack(PacketNumberSpace::Initial, range)),
             )
             .await,
             crypto_len - first.len
         );
+        assert!(!flight_bytes.is_reclaimable());
         let mut lost = None;
         let rtt = Duration::from_millis(8);
         let retry_at = Duration::from_millis(9);
@@ -646,6 +650,7 @@ async fn receive_server_flight(
         );
         let lost = lost.expect("authenticated ACK made the first range eligible");
         assert_eq!(lost, first);
+        assert!(!flight_bytes.is_reclaimable());
         let credit_before_retry = budget.remaining().unwrap();
         let mut output = [0; 1200];
         let packet = flight_bytes
@@ -683,11 +688,13 @@ async fn receive_server_flight(
                 kind,
                 receive,
                 &ack,
-                (&mut flight, budget, reply, route_ack)
+                (&mut flight, budget, reply, route_ack),
+                &mut |range| assert!(flight_bytes.record_ack(PacketNumberSpace::Initial, range)),
             )
             .await,
             first.len
         );
+        assert!(flight_bytes.is_reclaimable());
     } else {
         assert_eq!(
             relay_flight_ack(
@@ -696,7 +703,8 @@ async fn receive_server_flight(
                 kind,
                 receive,
                 &ack,
-                (&mut flight, budget, reply, route_ack)
+                (&mut flight, budget, reply, route_ack),
+                &mut |_| {},
             )
             .await,
             crypto_len
@@ -746,6 +754,7 @@ async fn relay_flight_ack(
         &mut FlightAckPeer,
         &mut IssuedAckRoute<'_>,
     ),
+    on_acked: &mut dyn FnMut(SentCryptoLong),
 ) -> usize {
     use quic_lattice_platform::packet::InitialAckSender;
     use quic_lattice_wire::AckFrameEncoder;
@@ -794,7 +803,12 @@ async fn relay_flight_ack(
     let incoming = from.recv_from(&mut wire).await.unwrap();
     assert_eq!(incoming.peer, peer);
     assert!(!incoming.truncated);
-    let accepted = route_ack(&mut wire[..incoming.len], &mut reply.server_receive, flight);
+    let accepted = route_ack(
+        &mut wire[..incoming.len],
+        &mut reply.server_receive,
+        flight,
+        on_acked,
+    );
     budget.receive_attributed(incoming.len as u64);
     accepted
 }
@@ -1138,7 +1152,10 @@ pub(super) async fn pending_initial_roundtrip(
         {
             let mut received_acks = 0u64;
             let mut route_ack =
-                |wire: &mut [u8], _: &mut AckHistory<8>, flight: &mut CryptoSendFlight| {
+                |wire: &mut [u8],
+                 _: &mut AckHistory<8>,
+                 flight: &mut CryptoSendFlight,
+                 on_acked: &mut dyn FnMut(SentCryptoLong)| {
                     let metadata = InitialDatagram {
                         path,
                         now,
@@ -1182,7 +1199,10 @@ pub(super) async fn pending_initial_roundtrip(
                             |owner, generation| {
                                 same_generation(owner, generation).then_some(&mut *flight)
                             },
-                            |range| accepted += range.len,
+                            |range| {
+                                accepted += range.len;
+                                on_acked(range);
+                            },
                             |ack| {
                                 assert!(ack.newly_acked_ack_eliciting);
                                 observed += 1;
@@ -1255,7 +1275,8 @@ pub(super) async fn pending_initial_roundtrip(
         };
         let mut route_ack = |wire: &mut [u8],
                              history: &mut AckHistory<8>,
-                             flight: &mut CryptoSendFlight| {
+                             flight: &mut CryptoSendFlight,
+                             on_acked: &mut dyn FnMut(SentCryptoLong)| {
             let metadata = InitialDatagram {
                 path,
                 now,
@@ -1320,7 +1341,10 @@ pub(super) async fn pending_initial_roundtrip(
                             flight,
                         })
                     },
-                    |range| accepted += range.len,
+                    |range| {
+                        accepted += range.len;
+                        on_acked(range);
+                    },
                     |receipt| {
                         assert!(receipt.newly_acked_ack_eliciting);
                         evidence += 1;

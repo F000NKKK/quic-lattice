@@ -19,6 +19,8 @@ pub struct PendingLongTlsOutput {
     offset: VarInt,
     bytes: Vec<u8>,
     sent: usize,
+    acked: usize,
+    ack_bitmap: Box<[u8]>,
     key_change: Option<KeyChange>,
 }
 
@@ -48,6 +50,67 @@ impl PendingLongTlsOutput {
     /// A zero result does not acknowledge the batch or release its retained bytes.
     pub fn unsent_len(&self) -> usize {
         self.bytes.len() - self.sent
+    }
+
+    /// Record a range reported by the authenticated ACK callback of this
+    /// batch's route and flight. Returns false if the receipt does not fit
+    /// this encryption level and its submitted interval.
+    ///
+    /// Coverage is by bytes, not packet numbers: ACKs can arrive out of
+    /// order, and ACKing overlapping retries must not count bytes twice.
+    pub fn record_ack(&mut self, space: PacketNumberSpace, receipt: SentCryptoLong) -> bool {
+        if space != self.space || receipt.len == 0 {
+            return false;
+        }
+        let Some(start) = receipt
+            .offset
+            .get()
+            .checked_sub(self.offset.get())
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        let Some(end) = start
+            .checked_add(receipt.len)
+            .filter(|end| *end <= self.sent)
+        else {
+            return false;
+        };
+        if self.acked == self.bytes.len() || (start == 0 && end == self.bytes.len()) {
+            self.acked = self.bytes.len();
+            self.ack_bitmap = Box::default();
+            return true;
+        }
+        if self.ack_bitmap.is_empty() {
+            self.ack_bitmap = vec![0; self.bytes.len().div_ceil(8)].into_boxed_slice();
+        }
+        let last = end - 1;
+        let first_byte = start / 8;
+        let last_byte = last / 8;
+        for (index, bits) in self.ack_bitmap[first_byte..=last_byte]
+            .iter_mut()
+            .enumerate()
+        {
+            let mut mask = u8::MAX;
+            if index == 0 {
+                mask <<= start % 8;
+            }
+            if first_byte + index == last_byte {
+                mask &= u8::MAX >> (7 - last % 8);
+            }
+            self.acked += (mask & !*bits).count_ones() as usize;
+            *bits |= mask;
+        }
+        if self.acked == self.bytes.len() {
+            self.ack_bitmap = Box::default();
+        }
+        true
+    }
+
+    /// The driver may release this batch after all bytes were acknowledged
+    /// and it took any key change. Lost/dropped packets alone never qualify.
+    pub fn is_reclaimable(&self) -> bool {
+        self.acked == self.bytes.len() && self.key_change.is_none()
     }
 
     /// Seal at most one sequential chunk with the current path allowance.
@@ -228,6 +291,8 @@ impl LongTlsDrain {
             offset,
             bytes,
             sent: 0,
+            acked: 0,
+            ack_bitmap: Box::default(),
             key_change,
         }))
     }
@@ -256,6 +321,48 @@ mod tests {
                 Some(bytes)
             );
         }
+    }
+
+    #[test]
+    fn only_distinct_acknowledged_bytes_retire_a_sent_batch() {
+        let mut drain = LongTlsDrain::new();
+        drain
+            .take(3, |out| {
+                out.extend_from_slice(b"old");
+                None
+            })
+            .unwrap();
+        let mut batch = drain
+            .take(20, |out| {
+                out.extend_from_slice(b"0123456789abcdefghij");
+                None
+            })
+            .unwrap()
+            .unwrap();
+        let receipt = |offset, len| SentCryptoLong {
+            number: quic_lattice_model::PacketNumber::new(0).unwrap(),
+            offset: VarInt::new(offset).unwrap(),
+            len,
+        };
+        let initial = PacketNumberSpace::Initial;
+        batch.sent = 13;
+        assert!(!batch.is_reclaimable());
+        assert!(!batch.record_ack(initial, receipt(14, 3))); // crosses the sent boundary
+        assert!(!batch.record_ack(initial, receipt(2, 2))); // previous batch
+        assert!(!batch.record_ack(initial, receipt(3, 0)));
+        assert!(!batch.record_ack(initial, receipt(4, usize::MAX)));
+        assert!(!batch.record_ack(PacketNumberSpace::Handshake, receipt(3, 13)));
+        assert!(batch.record_ack(initial, receipt(9, 7))); // tail first, crosses bitmap byte
+        assert!(batch.record_ack(initial, receipt(9, 7))); // retransmission overlap
+        assert!(batch.record_ack(initial, receipt(7, 7))); // partial overlap
+        assert!(!batch.is_reclaimable());
+        batch.sent = batch.bytes.len();
+        assert!(batch.record_ack(initial, receipt(14, 9)));
+        assert!(!batch.is_reclaimable());
+        assert!(batch.record_ack(initial, receipt(3, 4)));
+        assert!(batch.is_reclaimable());
+        assert!(batch.record_ack(initial, receipt(3, 20)));
+        assert!(batch.is_reclaimable());
     }
 
     #[test]
