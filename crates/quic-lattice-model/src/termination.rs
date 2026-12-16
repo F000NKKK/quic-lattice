@@ -32,6 +32,19 @@ impl ConnectionTermination {
         }
     }
 
+    /// Silently retires an open connection at its current idle deadline
+    /// (RFC 9000 §10.1). Re-evaluate the idle timer before calling: an older
+    /// scheduled wake must not override fresh application activity.
+    /// Closing and draining retain their separate deadlines.
+    pub fn expire_idle(&mut self, now: Duration, idle_deadline: Option<Duration>) -> bool {
+        if *self == Self::Open && idle_deadline.is_some_and(|deadline| now >= deadline) {
+            *self = Self::Closed;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Retention deadline for closing or draining state.
     pub const fn deadline(self) -> Option<Duration> {
         match self {

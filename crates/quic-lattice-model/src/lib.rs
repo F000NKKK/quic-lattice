@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod connection_idle;
+pub use connection_idle::ConnectionIdle;
 mod connection_receive;
 pub use connection_receive::{ConnectionReceive, ConnectionReceiveError};
 mod connection_send;

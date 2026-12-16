@@ -107,6 +107,14 @@ and checks loss with the new estimate. The same loss entry point serves a
 time-threshold timer event. Authentication, path routing and timer scheduling
 are still driver responsibilities.
 
+The connection idle model keeps an independent deadline from the smaller
+nonzero idle-timeout offer, with a floor of three current PTO intervals.
+Only a processed peer packet or the first successfully sent ack-eliciting
+packet after a receive restarts it. ACK-only sends and repeated probes do not
+extend an unresponsive connection. The driver supplies authenticated peer
+parameters and schedules or retires the connection; the model sends no
+keepalives and owns no socket.
+
 Only a future connection driver will own handshake progression, stream
 lifecycle, loss recovery, pacing, path state and socket scheduling.
 
