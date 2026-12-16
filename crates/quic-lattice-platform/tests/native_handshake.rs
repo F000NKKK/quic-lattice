@@ -528,6 +528,11 @@ fn pending_route_fails_without_exposing_oversized_tls_output() {
     exercise_pending_route(fixture::PendingRouteCase::OutputBudget);
 }
 
+#[test]
+fn pending_route_timer_reclaims_issued_hint_without_losing_a_parked_read() {
+    exercise_pending_route(fixture::PendingRouteCase::OutputBudgetTimer);
+}
+
 fn exercise_pending_route(case: fixture::PendingRouteCase) {
     let mut runtime = Runtime::new().unwrap();
     let sockets = NativeProvider::new(runtime.handle().reactor().clone());

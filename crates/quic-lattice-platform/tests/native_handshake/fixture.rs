@@ -920,6 +920,7 @@ pub(super) enum PendingRouteCase {
     Probe,
     FrameRefusal,
     OutputBudget,
+    OutputBudgetTimer,
 }
 
 pub(super) async fn pending_initial_roundtrip(
@@ -1791,7 +1792,10 @@ pub(super) async fn pending_initial_roundtrip(
         );
         return;
     }
-    if case == PendingRouteCase::OutputBudget {
+    if matches!(
+        case,
+        PendingRouteCase::OutputBudget | PendingRouteCase::OutputBudgetTimer
+    ) {
         use quic_lattice_platform::routing::PendingLongTlsOutputError;
         let OriginalInitialRoute::Pending(pending) = routes.lookup_mut(path, ORIGINAL_DCID, now)
         else {
@@ -1816,21 +1820,47 @@ pub(super) async fn pending_initial_roundtrip(
         use async_lattice::runtime::timer::Clock;
         use quic_lattice_platform::routing::InitialWait;
 
-        struct Expired(Instant);
-        impl Clock for Expired {
+        use std::{
+            cell::Cell,
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+
+        struct Deadline(std::sync::Mutex<(Instant, bool)>);
+        impl Clock for Deadline {
             fn now(&self) -> Instant {
-                self.0
+                self.0.lock().unwrap().0
             }
 
-            async fn sleep_until(&self, _: Instant) {
-                panic!("an elapsed deadline never starts a timer")
+            async fn sleep_until(&self, deadline: Instant) {
+                assert!(self.now() < deadline);
+                poll_fn(|cx| {
+                    let mut state = self.0.lock().unwrap();
+                    if std::mem::take(&mut state.1) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        state.0 = deadline;
+                        Poll::Ready(())
+                    }
+                })
+                .await;
             }
         }
 
-        let clock = Expired(expires);
+        let delayed = case == PendingRouteCase::OutputBudgetTimer;
+        let clock = Deadline(std::sync::Mutex::new((
+            if delayed { now } else { expires },
+            delayed,
+        )));
+        let polls = Cell::new(0);
         let mut bytes = [0; 32];
         {
-            let mut receive = std::pin::pin!(rx.recv_from(&mut bytes));
+            let mut socket_receive = std::pin::pin!(rx.recv_from(&mut bytes));
+            let mut receive = std::pin::pin!(poll_fn(|cx| {
+                polls.set(polls.get() + 1);
+                socket_receive.as_mut().poll(cx)
+            }));
             assert!(matches!(
                 routes
                     .wait_for_receive_with_issued(
@@ -1842,6 +1872,8 @@ pub(super) async fn pending_initial_roundtrip(
                     .await,
                 InitialWait::Expired(1)
             ));
+            assert_eq!(polls.get(), usize::from(delayed));
+            assert_eq!(clock.now(), expires);
             assert!(issued.lookup(&issued_id).is_none());
             assert_eq!(routes.next_deadline(), None);
             assert_eq!(
