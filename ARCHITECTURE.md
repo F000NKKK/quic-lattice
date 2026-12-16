@@ -70,7 +70,9 @@ A successful atomic UDP send commits the cursor, path allowance and exact
 sent range together. A definitely unsent draft leaves that chunk pending;
 the next seal uses a fresh packet number if protection already took place.
 Finishing the cursor does not retire the batch: recovery can still borrow
-its original bytes until their ACKs or retirement.
+its original bytes until their ACKs or retirement. Its retry entry only
+borrows the already submitted prefix and uses the loss receipt to select
+the original range. It never advances the first-transmission cursor.
 
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.

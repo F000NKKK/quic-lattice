@@ -89,6 +89,37 @@ impl PendingLongTlsOutput {
         }))
     }
 
+    /// Re-protect a lost range from the same route, encryption level and
+    /// flight. Retry borrows only previously submitted bytes, never advances
+    /// the first-transmission cursor, and consumes a fresh packet number.
+    ///
+    /// The caller selects the loss receipt emitted by
+    /// [CryptoSendFlight::detect_losses] for this batch and commits the
+    /// returned draft only after UDP accepts the entire datagram.
+    pub fn seal_retry<'packet, 'state, P: LongPacketSealing>(
+        &self,
+        (prefix, width): (&V1LongPrefix<'_>, PacketNumberWidth),
+        lost: SentCryptoLong,
+        (flight, numbers, path): (
+            &'state mut CryptoSendFlight,
+            &mut PacketNumbers,
+            &'state mut PathAmplification,
+        ),
+        sent_at: Duration,
+        output: (&'packet mut [u8], &P),
+    ) -> Result<RecoverableCryptoLong<'packet, 'state>, TrackedCryptoLongError<P::Error>> {
+        let submitted = RetainedCrypto::new(self.space, self.offset, &self.bytes[..self.sent])
+            .expect("checked while draining TLS output");
+        flight.seal_retained(
+            prefix,
+            width,
+            (&submitted, lost.offset, lost.len),
+            (numbers, path),
+            sent_at,
+            output,
+        )
+    }
+
     /// Take the keys for future output without changing this batch's level.
     /// 1-RTT keys alone are not proof that the peer has finished handshaking.
     pub fn take_key_change(&mut self) -> Option<KeyChange> {
