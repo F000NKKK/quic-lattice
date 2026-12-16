@@ -26,6 +26,8 @@ use transport_lattice::{
     platform::{UdpBind, UdpSocket},
 };
 
+#[path = "dns/doq.rs"]
+mod doq;
 #[path = "../../../crates/quic-lattice-platform/tests/native_handshake/fixture.rs"]
 mod fixture;
 
@@ -226,6 +228,34 @@ fn receive_response(bytes: &[u8]) -> &[u8] {
     contents
 }
 
+async fn authenticate(
+    client: &mut fixture::Peer<'_>,
+    server: &mut fixture::Peer<'_>,
+    client_socket: &impl UdpSocket,
+    server_socket: &impl UdpSocket,
+    alpn: &[u8],
+) {
+    let mut authenticated = false;
+    for _ in 0..12 {
+        let from_client = fixture::flight(client, server, client_socket, server_socket).await;
+        let from_server = fixture::flight(server, client, server_socket, client_socket).await;
+        if client.application.is_some()
+            && server.application.is_some()
+            && !client.tls().is_handshaking()
+            && !server.tls().is_handshaking()
+        {
+            authenticated = true;
+            break;
+        }
+        assert!(from_client || from_server, "TLS handshake stalled");
+    }
+    assert!(authenticated);
+    assert!(client.reordered_handshake_seen());
+    assert!(server.reordered_handshake_seen());
+    assert_eq!(client.tls().alpn_protocol(), Some(alpn));
+    assert_eq!(server.tls().alpn_protocol(), Some(alpn));
+}
+
 #[test]
 fn doh3_query_and_answer_over_authenticated_native_loopback() {
     let mut scratch = fixture::Scratch::new();
@@ -237,27 +267,14 @@ fn doh3_query_and_answer_over_authenticated_native_loopback() {
             let local = "127.0.0.1:0".parse().unwrap();
             let client_socket = UdpBind::bind(&provider, local).await.unwrap();
             let server_socket = UdpBind::bind(&provider, local).await.unwrap();
-            let mut authenticated = false;
-            for _ in 0..12 {
-                let from_client =
-                    fixture::flight(&mut client, &mut server, &client_socket, &server_socket).await;
-                let from_server =
-                    fixture::flight(&mut server, &mut client, &server_socket, &client_socket).await;
-                if client.application.is_some()
-                    && server.application.is_some()
-                    && !client.tls().is_handshaking()
-                    && !server.tls().is_handshaking()
-                {
-                    authenticated = true;
-                    break;
-                }
-                assert!(from_client || from_server, "TLS handshake stalled");
-            }
-            assert!(authenticated);
-            assert!(client.reordered_handshake_seen());
-            assert!(server.reordered_handshake_seen());
-            assert_eq!(client.tls().alpn_protocol(), Some(b"h3".as_slice()));
-            assert_eq!(server.tls().alpn_protocol(), Some(b"h3".as_slice()));
+            authenticate(
+                &mut client,
+                &mut server,
+                &client_socket,
+                &server_socket,
+                b"h3",
+            )
+            .await;
 
             let _retained_handshake_keys = (
                 fixture::handshake_keys(&client),

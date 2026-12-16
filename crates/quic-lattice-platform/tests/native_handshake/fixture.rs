@@ -49,6 +49,15 @@ pub(super) fn peers<'a>(
     client_params: &[u8],
     server_params: &[u8],
 ) -> (Peer<'a>, Peer<'a>) {
+    peers_with_alpn(scratch, client_params, server_params, b"h3")
+}
+
+pub(super) fn peers_with_alpn<'a>(
+    scratch: &'a mut Scratch,
+    client_params: &[u8],
+    server_params: &[u8],
+    alpn: &[u8],
+) -> (Peer<'a>, Peer<'a>) {
     #[cfg(feature = "tls-rustls-ring")]
     #[allow(deprecated)]
     let crypto = Arc::new(crypto::ring::default_provider());
@@ -65,7 +74,7 @@ pub(super) fn peers<'a>(
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)
         .unwrap();
-    server_config.alpn_protocols = vec![b"h3".to_vec()];
+    server_config.alpn_protocols = vec![alpn.to_vec()];
     server_config.send_tls13_tickets = 0;
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
@@ -74,7 +83,7 @@ pub(super) fn peers<'a>(
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    client_config.alpn_protocols = vec![b"h3".to_vec()];
+    client_config.alpn_protocols = vec![alpn.to_vec()];
     let client = RustlsClient::new(Arc::new(client_config), "localhost".try_into().unwrap());
     let server = RustlsServer::new(Arc::new(server_config));
     let [[ci, ch], [si, sh]] = &mut scratch.bytes;
