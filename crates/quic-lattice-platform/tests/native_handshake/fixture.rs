@@ -1813,15 +1813,56 @@ pub(super) async fn pending_initial_roundtrip(
             storage_pool.try_acquire(),
             Err(PoolError::Exhausted)
         ));
-        assert_eq!(
-            routes.evict_expired_issued(expires, &mut issued, same_generation),
-            (1, 1)
-        );
-        assert!(issued.lookup(&issued_id).is_none());
-        assert_eq!(
-            storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
-            storage_address
-        );
+        use async_lattice::runtime::timer::Clock;
+        use quic_lattice_platform::routing::InitialWait;
+
+        struct Expired(Instant);
+        impl Clock for Expired {
+            fn now(&self) -> Instant {
+                self.0
+            }
+
+            async fn sleep_until(&self, _: Instant) {
+                panic!("an elapsed deadline never starts a timer")
+            }
+        }
+
+        let clock = Expired(expires);
+        let mut bytes = [0; 32];
+        {
+            let mut receive = std::pin::pin!(rx.recv_from(&mut bytes));
+            assert!(matches!(
+                routes
+                    .wait_for_receive_with_issued(
+                        &clock,
+                        receive.as_mut(),
+                        &mut issued,
+                        same_generation
+                    )
+                    .await,
+                InitialWait::Expired(1)
+            ));
+            assert!(issued.lookup(&issued_id).is_none());
+            assert_eq!(routes.next_deadline(), None);
+            assert_eq!(
+                storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+                storage_address
+            );
+            tx.send_to(b"after deadline", path.local).await.unwrap();
+            let InitialWait::Received(result) = routes
+                .wait_for_receive_with_issued(&clock, receive.as_mut(), &mut issued, |_, _| {
+                    panic!("no hint scan for ordinary receive")
+                })
+                .await
+            else {
+                panic!("same receive must finish after timeout")
+            };
+            let received = result.unwrap();
+            assert_eq!(received.peer, path.peer);
+            assert_eq!(received.len, b"after deadline".len());
+            assert!(!received.truncated);
+        }
+        assert_eq!(&bytes[..b"after deadline".len()], b"after deadline");
         return;
     }
     let fresh_hint = issued.lookup(&issued_id).unwrap().clone();

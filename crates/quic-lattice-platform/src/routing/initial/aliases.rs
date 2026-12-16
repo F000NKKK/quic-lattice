@@ -202,15 +202,25 @@ impl<T> OriginalInitialRoutes<T> {
         clock: &impl Clock,
         receive: Pin<&mut F>,
     ) -> InitialWait<F::Output> {
+        self.wait_for_receive_retiring(clock, receive, Self::evict_expired)
+            .await
+    }
+
+    pub(super) async fn wait_for_receive_retiring<F: Future + ?Sized>(
+        &mut self,
+        clock: &impl Clock,
+        receive: Pin<&mut F>,
+        retire: impl FnOnce(&mut Self, Instant) -> usize,
+    ) -> InitialWait<F::Output> {
         let Some(deadline) = self.next_deadline() else {
             return InitialWait::Received(receive.await);
         };
         let now = clock.now();
         if now >= deadline {
-            return InitialWait::Expired(self.evict_expired(now));
+            return InitialWait::Expired(retire(self, now));
         }
         match race(clock.sleep_until(deadline), receive).await {
-            Either::First(()) => InitialWait::Expired(self.evict_expired(clock.now())),
+            Either::First(()) => InitialWait::Expired(retire(self, clock.now())),
             Either::Second(value) => InitialWait::Received(value),
         }
     }

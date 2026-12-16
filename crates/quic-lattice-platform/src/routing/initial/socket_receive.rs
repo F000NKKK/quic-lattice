@@ -1,4 +1,5 @@
-use core::fmt;
+use async_lattice::runtime::timer::Clock;
+use core::{fmt, future::Future, pin::Pin};
 use std::time::Instant;
 
 use quic_lattice_model::{
@@ -15,7 +16,7 @@ use crate::routing::route_existing_v1_long;
 
 use super::{
     BufferedPendingInitialTls, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
-    InitialPath, OpenClientInitialError, OriginalInitialRoute, OriginalInitialRoutes,
+    InitialPath, InitialWait, OpenClientInitialError, OriginalInitialRoute, OriginalInitialRoutes,
     PendingInitial, PendingInitialTlsError, PromoteInitialRouteError, RegisterInitialRouteError,
     RoutedInitialMut, StartInitialTlsError, TakeInitialRouteError, split_client_initial,
 };
@@ -258,6 +259,26 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
             self.prune_issued_initials(now, issued, is_current)
         };
         (expired, pruned)
+    }
+
+    /// Wait for a socket receive or retire expired Initial owners and pending
+    /// issued hints in one timer turn. Live issued routes are not involved.
+    ///
+    /// Expiry is biased as in [Self::wait_for_receive]. The count in
+    /// [InitialWait::Expired] is the number of original owners retired, not
+    /// the size of the issued hint table. The caller retains the pinned
+    /// receive and can poll it again. No socket or task is started.
+    pub async fn wait_for_receive_with_issued<F: Future + ?Sized, const WIDTH: usize, G>(
+        &mut self,
+        clock: &impl Clock,
+        receive: Pin<&mut F>,
+        issued: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        is_current: impl FnMut(&T, &G) -> bool,
+    ) -> InitialWait<F::Output> {
+        self.wait_for_receive_retiring(clock, receive, |routes, now| {
+            routes.evict_expired_issued(now, issued, is_current).0
+        })
+        .await
     }
 
     /// Receive a Handshake sent to the pending owner's issued CID. Check packet
