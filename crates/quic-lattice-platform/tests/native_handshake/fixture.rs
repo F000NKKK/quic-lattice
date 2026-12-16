@@ -445,7 +445,10 @@ async fn receive_server_flight(
     to: &impl UdpSocket,
     send: &Keys,
     receive: &Keys,
-    flight_bytes: &mut quic_lattice_platform::routing::PendingLongTlsOutput,
+    (output_queue, space): (
+        &mut quic_lattice_platform::routing::PendingLongTlsQueue,
+        quic_lattice_model::PacketNumberSpace,
+    ),
     (tls, budget, reply, route_ack): (
         &mut Connection,
         &mut quic_lattice_model::PathAmplification,
@@ -462,12 +465,13 @@ async fn receive_server_flight(
         CryptoLongPacketError, CryptoSendFlight, TrackedCryptoLongError,
     };
 
-    let kind = match flight_bytes.space() {
+    let kind = match space {
         PacketNumberSpace::Initial => V1PacketKind::Initial,
         PacketNumberSpace::Handshake => V1PacketKind::Handshake,
         PacketNumberSpace::ApplicationData => unreachable!(),
     };
-    let crypto_len = flight_bytes.as_bytes().len();
+    let batch = output_queue.next_batch(space).unwrap();
+    let (crypto_start, crypto_len) = (batch.offset(), batch.as_bytes().len());
     let peer = to.local_addr().unwrap();
     let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
     let mut ack = AckHistory::<8>::new();
@@ -498,11 +502,11 @@ async fn receive_server_flight(
         let mut bytes = [0; 1200];
         let sealer = RustlsPacketSealer(&send.local);
         assert!(matches!(
-            flight_bytes.seal_retry(
+            batch.seal_retry(
                 (&prefix, PacketNumberWidth::Two),
                 SentCryptoLong {
                     number: PacketNumber::new(0).unwrap(),
-                    offset: flight_bytes.offset(),
+                    offset: crypto_start,
                     len: block,
                 },
                 (&mut flight, &mut numbers, budget),
@@ -514,7 +518,7 @@ async fn receive_server_flight(
             ))
         ));
         assert_eq!(bytes, [0; 1200]);
-        let draft = flight_bytes
+        let draft = batch
             .seal_next(
                 (&prefix, PacketNumberWidth::Two),
                 std::num::NonZeroUsize::new(block).unwrap(),
@@ -528,7 +532,7 @@ async fn receive_server_flight(
         // No UDP call: cancellation must leave all bytes and credit for retry.
         #[allow(clippy::drop_non_drop)]
         drop(draft);
-        assert_eq!(flight_bytes.unsent_len(), crypto_len);
+        assert_eq!(batch.unsent_len(), crypto_len);
         assert_eq!(budget.remaining(), Some(initial_credit));
         assert_eq!(flight.last_ack_eliciting_send(), None);
     }
@@ -539,11 +543,12 @@ async fn receive_server_flight(
             packets - 1 - i
         };
         let len = block.min(crypto_len - index * block);
-        let offset = VarInt::new(flight_bytes.offset().get() + (index * block) as u64).unwrap();
+        let offset = VarInt::new(crypto_start.get() + (index * block) as u64).unwrap();
         let mut bytes = [0x5a; 1200];
         let sealer = RustlsPacketSealer(&send.local);
+        let batch = output_queue.next_batch(space).unwrap();
         let (receipt, sent_len) = if kind == V1PacketKind::Initial {
-            let packet = flight_bytes
+            let packet = batch
                 .seal_next(
                     (&prefix, PacketNumberWidth::Two),
                     std::num::NonZeroUsize::new(block).unwrap(),
@@ -558,7 +563,7 @@ async fn receive_server_flight(
             from.send_to(packet.as_bytes(), peer).await.unwrap();
             let receipt = packet.commit();
             assert_eq!(receipt.number.get(), 1 + i as u64);
-            assert_eq!(flight_bytes.unsent_len(), crypto_len - index * block - len);
+            assert_eq!(batch.unsent_len(), crypto_len - index * block - len);
             (receipt, sent_len)
         } else {
             // Keep the reverse-order Handshake fixture to exercise buffering.
@@ -566,7 +571,7 @@ async fn receive_server_flight(
                 .seal_retained(
                     &prefix,
                     PacketNumberWidth::Two,
-                    (&flight_bytes.retained(), offset, len),
+                    (&batch.retained(), offset, len),
                     (&mut numbers, budget),
                     Duration::ZERO,
                     (&mut bytes, &sealer),
@@ -601,27 +606,14 @@ async fn receive_server_flight(
         }
         total += delivered;
     }
-    if kind == V1PacketKind::Initial {
-        let mut bytes = [0x5a; 1200];
-        let sealer = RustlsPacketSealer(&send.local);
-        assert!(
-            flight_bytes
-                .seal_next(
-                    (&prefix, PacketNumberWidth::Two),
-                    std::num::NonZeroUsize::new(block).unwrap(),
-                    (&mut flight, &mut numbers, budget),
-                    Duration::ZERO,
-                    (&mut bytes, &sealer),
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(bytes, [0x5a; 1200]);
+    if let Some(first) = skipped {
+        // There is no first-send cursor now, but this route still owns all
+        // Initial bytes until its authenticated ACKs retire the batch.
+        assert!(output_queue.next_batch(space).is_none());
+        let retained = output_queue.retry_batch(space, first).unwrap();
         assert_eq!(
-            flight_bytes
-                .retained()
-                .range(flight_bytes.offset(), crypto_len),
-            Some(flight_bytes.as_bytes())
+            retained.retained().range(crypto_start, crypto_len),
+            Some(retained.as_bytes())
         );
     }
     assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
@@ -644,7 +636,7 @@ async fn receive_server_flight(
             assert_eq!(deadline.action, RecoveryAction::Probe);
             let header = (&prefix, PacketNumberWidth::Two);
             assert!(
-                flight_bytes
+                output_queue
                     .seal_due_probe(
                         header,
                         (&mut flight, &mut numbers, budget),
@@ -660,7 +652,7 @@ async fn receive_server_flight(
                     .is_none()
             );
             {
-                let draft = flight_bytes
+                let draft = output_queue
                     .seal_due_probe(
                         header,
                         (&mut flight, &mut numbers, budget),
@@ -668,7 +660,7 @@ async fn receive_server_flight(
                         (&mut output, &sealer),
                     )
                     .unwrap()
-                    .unwrap();
+                    .expect("probe must find a retained batch after all first sends");
                 assert_eq!(draft.as_bytes().len(), 1200);
             }
             assert_eq!(budget.remaining(), Some(credit));
@@ -676,7 +668,7 @@ async fn receive_server_flight(
                 recovery.next_deadline(view(&flight), deadline.at, phase),
                 Some(deadline)
             );
-            let probe = flight_bytes
+            let probe = output_queue
                 .seal_due_probe(
                     header,
                     (&mut flight, &mut numbers, budget),
@@ -696,7 +688,7 @@ async fn receive_server_flight(
                 deadline.at + deadline.at * 2
             );
             assert!(
-                flight_bytes
+                output_queue
                     .seal_due_probe(
                         header,
                         (&mut flight, &mut numbers, budget),
@@ -716,14 +708,12 @@ async fn receive_server_flight(
                     receive,
                     &ack,
                     (&mut flight, budget, reply, route_ack),
-                    &mut |range| assert!(
-                        flight_bytes.record_ack(PacketNumberSpace::Initial, range)
-                    ),
+                    &mut |range| assert!(output_queue.record_ack(space, range)),
                 )
                 .await,
                 crypto_len - first.len
             );
-            assert!(!flight_bytes.is_reclaimable());
+            assert!(output_queue.retry_batch(space, first).is_some());
             let mut lost = None;
             let retry_at = Duration::from_millis(9);
             assert!(
@@ -741,7 +731,9 @@ async fn receive_server_flight(
             let lost = lost.expect("authenticated ACK made the first range eligible");
             assert_eq!(lost, first);
             let credit = budget.remaining().unwrap();
-            let packet = flight_bytes
+            let packet = output_queue
+                .retry_batch(space, lost)
+                .unwrap()
                 .seal_retry(
                     (&prefix, PacketNumberWidth::Two),
                     lost,
@@ -759,7 +751,7 @@ async fn receive_server_flight(
             receipt.number.get(),
             1 + packets as u64 + u64::from(probe_without_ack)
         );
-        assert_eq!(flight_bytes.unsent_len(), 0);
+        assert!(output_queue.next_batch(space).is_none());
         assert_eq!(budget.remaining(), Some(credit_before_retry - 1200));
         let mut input = [0; 1200];
         let incoming = to.recv_from(&mut input).await.unwrap();
@@ -781,7 +773,7 @@ async fn receive_server_flight(
                 receive,
                 &ack,
                 (&mut flight, budget, reply, route_ack),
-                &mut |range| assert!(flight_bytes.record_ack(PacketNumberSpace::Initial, range)),
+                &mut |range| assert!(output_queue.record_ack(space, range)),
             )
             .await,
             if probe_without_ack {
@@ -790,7 +782,7 @@ async fn receive_server_flight(
                 first.len
             }
         );
-        assert!(flight_bytes.is_reclaimable());
+        assert!(output_queue.retry_batch(space, first).is_none());
         if probe_without_ack {
             let mut original_retired = false;
             flight.detect_losses(
@@ -1361,13 +1353,13 @@ pub(super) async fn pending_initial_roundtrip(
                 tx,
                 &server_initial,
                 client.initial.keys.as_ref().unwrap(),
-                output.next_batch(PacketNumberSpace::Initial).unwrap(),
+                (&mut output, PacketNumberSpace::Initial),
                 (tls, &mut budget, &mut initial_ack_client, &mut route_ack),
                 case == PendingRouteCase::Probe,
             )
             .await;
         }
-        let handshake_flight = {
+        {
             let OriginalInitialRoute::Pending(pending) =
                 routes.lookup_mut(path, ORIGINAL_DCID, now)
             else {
@@ -1387,8 +1379,7 @@ pub(super) async fn pending_initial_roundtrip(
                 handshake.take_key_change(),
                 Some(KeyChange::OneRtt { .. })
             ));
-            handshake
-        };
+        }
         let Some(KeyChange::Handshake {
             keys: client_handshake,
         }) = tls.write_hs(&mut Vec::new())
@@ -1521,7 +1512,7 @@ pub(super) async fn pending_initial_roundtrip(
             tx,
             &server_handshake,
             &client_handshake,
-            handshake_flight,
+            (&mut output, PacketNumberSpace::Handshake),
             (tls, &mut budget, &mut ack_client, &mut route_ack),
             false,
         )
