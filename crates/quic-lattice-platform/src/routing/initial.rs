@@ -217,6 +217,6 @@ pub use admission::{
 };
 mod aliases;
 pub use aliases::{
-    InitialPath, OriginalInitialRoute, OriginalInitialRoutes, RegisterInitialRouteError,
-    TakeInitialRouteError,
+    InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,
+    RegisterInitialRouteError, TakeInitialRouteError,
 };

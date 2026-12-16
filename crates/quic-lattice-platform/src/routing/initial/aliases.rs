@@ -1,10 +1,16 @@
 use core::fmt;
 use std::{
     collections::{HashMap, TryReserveError},
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     time::Instant,
 };
 
+use async_lattice::runtime::{
+    race::{Either, race},
+    timer::Clock,
+};
 use quic_lattice_model::V1_MAX_CONNECTION_ID_LEN;
 
 use super::{
@@ -95,6 +101,15 @@ pub enum OriginalInitialRoute<T> {
     Pending(T),
 }
 
+/// One event observed while a socket owner waits for data or Initial expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialWait<T> {
+    /// Output of the receive future, including any transport error.
+    Received(T),
+    /// Number of pending aliases removed by the timer.
+    Expired(usize),
+}
+
 struct Alias<T> {
     id: [u8; V1_MAX_CONNECTION_ID_LEN],
     len: usize,
@@ -139,6 +154,32 @@ impl<T> OriginalInitialRoutes<T> {
     /// This lookup neither scans the index nor starts a task.
     pub const fn next_deadline(&self) -> Option<Instant> {
         self.earliest
+    }
+
+    /// Waits on a caller-owned receive and the nearest pending deadline.
+    ///
+    /// An already expired route is retired without polling the receive. If
+    /// the timer and receive are ready on the same wake, expiry is polled
+    /// first. A receive that has yielded an output is never discarded, even
+    /// if its poll crossed the deadline; the caller checks routing using the
+    /// current time. After expiry the same pinned receive can be polled again.
+    /// No socket is opened and no task is started.
+    pub async fn wait_for_receive<F: Future + ?Sized>(
+        &mut self,
+        clock: &impl Clock,
+        receive: Pin<&mut F>,
+    ) -> InitialWait<F::Output> {
+        let Some(deadline) = self.next_deadline() else {
+            return InitialWait::Received(receive.await);
+        };
+        let now = clock.now();
+        if now >= deadline {
+            return InitialWait::Expired(self.evict_expired(now));
+        }
+        match race(clock.sleep_until(deadline), receive).await {
+            Either::First(()) => InitialWait::Expired(self.evict_expired(clock.now())),
+            Either::Second(value) => InitialWait::Received(value),
+        }
     }
 
     /// Publishes an alias after the first packet is verified and TLS startup

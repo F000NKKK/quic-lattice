@@ -17,8 +17,8 @@ pub use initial::{
     open_first_client_initial,
 };
 pub use initial::{
-    InitialPath, OriginalInitialRoute, OriginalInitialRoutes, RegisterInitialRouteError,
-    TakeInitialRouteError,
+    InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,
+    RegisterInitialRouteError, TakeInitialRouteError,
 };
 
 pub use crate::packet::short::{

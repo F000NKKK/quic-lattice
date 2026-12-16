@@ -268,3 +268,162 @@ fn earliest_initial_deadline_follows_only_current_pending_routes() {
     assert_eq!(routes.evict_expired(last), 1);
     assert_eq!(routes.next_deadline(), None);
 }
+
+#[test]
+fn ready_initial_expiry_does_not_poll_or_consume_the_receive() {
+    use async_lattice::runtime::timer::Clock;
+    use quic_lattice_platform::routing::{InitialPath, InitialWait, OriginalInitialRoutes};
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+        time::Instant,
+    };
+
+    struct Fixed(Instant);
+    impl Clock for Fixed {
+        fn now(&self) -> Instant {
+            self.0
+        }
+        async fn sleep_until(&self, _: Instant) {
+            panic!("no timer is needed for an overdue route");
+        }
+    }
+
+    let first = Instant::now();
+    let deadline = first + std::time::Duration::from_secs(1);
+    let path = InitialPath {
+        local: "[::1]:853".parse().unwrap(),
+        peer: "[::1]:10000".parse().unwrap(),
+    };
+    let mut routes = OriginalInitialRoutes::new(1, 1);
+    routes
+        .register(path, b"original", first, deadline, ())
+        .unwrap();
+    let now = Fixed(deadline);
+    let mut receive = pin!(std::future::ready(42));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        pin!(routes.wait_for_receive(&now, receive.as_mut())).poll(&mut cx),
+        Poll::Ready(InitialWait::Expired(1))
+    );
+    assert_eq!(
+        pin!(routes.wait_for_receive(&now, receive.as_mut())).poll(&mut cx),
+        Poll::Ready(InitialWait::Received(42))
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn keep_the_same_native_udp_read_across_an_initial_expiry() {
+    use async_lattice::{native::Runtime, runtime::timer::Clock};
+    use quic_lattice_platform::routing::{InitialPath, InitialWait, OriginalInitialRoutes};
+    use std::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+    use transport_lattice::{
+        NativeProvider,
+        platform::{UdpBind, UdpSocket},
+    };
+
+    let mut runtime = Runtime::new().unwrap();
+    let clock = runtime.handle().clone();
+    let provider = NativeProvider::new(clock.reactor().clone());
+    runtime
+        .block_on_until(clock.now() + Duration::from_secs(5), async {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let receiver = UdpBind::bind(&provider, local).await.unwrap();
+            let sender = UdpBind::bind(&provider, local).await.unwrap();
+            let path = InitialPath {
+                local: receiver.local_addr().unwrap(),
+                peer: sender.local_addr().unwrap(),
+            };
+            let mut routes = OriginalInitialRoutes::new(1, 1);
+            let mut packet = [0; 32];
+            {
+                let mut receive = pin!(receiver.recv_from(&mut packet));
+                poll_fn(|cx| {
+                    assert!(
+                        receive.as_mut().poll(cx).is_pending(),
+                        "UDP read has started with no data"
+                    );
+                    Poll::Ready(())
+                })
+                .await;
+                let now = clock.now();
+                routes
+                    .register(path, b"original", now, now + Duration::from_millis(20), ())
+                    .unwrap();
+                assert!(matches!(
+                    routes.wait_for_receive(&clock, receive.as_mut()).await,
+                    InitialWait::Expired(1)
+                ));
+                // The same receive is kept pinned, including any backend request it owns.
+                sender.send_to(b"next datagram", path.local).await.unwrap();
+                let InitialWait::Received(result) =
+                    routes.wait_for_receive(&clock, receive.as_mut()).await
+                else {
+                    panic!("expected the parked UDP read to finish");
+                };
+                let meta = result.unwrap();
+                assert_eq!(meta.peer, path.peer);
+                assert_eq!(meta.len, b"next datagram".len());
+                assert!(!meta.truncated);
+            }
+            assert_eq!(&packet[..b"next datagram".len()], b"next datagram");
+        })
+        .unwrap();
+}
+
+#[test]
+fn keep_a_datagram_completed_during_the_deadline_poll() {
+    use async_lattice::runtime::timer::Clock;
+    use quic_lattice_platform::routing::{InitialPath, InitialWait, OriginalInitialRoutes};
+    use std::{
+        future::poll_fn,
+        pin::pin,
+        sync::Mutex,
+        task::{Context, Poll, Waker},
+        time::{Duration, Instant},
+    };
+
+    struct Manual(Mutex<Instant>);
+    impl Clock for Manual {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+        async fn sleep_until(&self, deadline: Instant) {
+            poll_fn(|_| {
+                if self.now() >= deadline {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let path = InitialPath {
+        local: "[::1]:853".parse().unwrap(),
+        peer: "[::1]:10001".parse().unwrap(),
+    };
+    let clock = Manual(Mutex::new(now));
+    let mut routes = OriginalInitialRoutes::new(1, 1);
+    routes
+        .register(path, b"original", now, deadline, ())
+        .unwrap();
+    let mut receive = pin!(async {
+        *clock.0.lock().unwrap() = deadline;
+        [42, 43]
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        pin!(routes.wait_for_receive(&clock, receive.as_mut())).poll(&mut cx),
+        Poll::Ready(InitialWait::Received([42, 43]))
+    );
+    let mut next = pin!(std::future::pending::<()>());
+    assert_eq!(
+        pin!(routes.wait_for_receive(&clock, next.as_mut())).poll(&mut cx),
+        Poll::Ready(InitialWait::Expired(1))
+    );
+}

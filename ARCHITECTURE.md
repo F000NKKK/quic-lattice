@@ -264,3 +264,9 @@ admission, promotion or retirement. A timer wake calls `evict_expired`,
 which drops due handshake permits even when the UDP socket is idle and
 leaves later handshakes alone. No timer or background task is created by
 the index.
+
+`wait_for_receive` combines that timer with the owner's pinned datagram
+receive. If expiry wins, the owner can poll the same receive again without
+cancelling an in-flight backend operation. If polling the receive completed
+it as a deadline passed, the returned datagram is kept and is routed using
+the current time. No socket or task is owned by this helper.
