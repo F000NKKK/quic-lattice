@@ -48,9 +48,10 @@ pub fn decode_ack_timing(bytes: &[u8]) -> Result<AckTiming, AckTimingError> {
         if seen & flag != 0 {
             return Err(AckTimingError::Duplicate(param.id));
         }
-        let (n, _, suffix) =
-            VarInt::decode(param.value).map_err(|_| AckTimingError::InvalidValue(param.id))?;
-        if !suffix.is_empty() || n.get() > bound {
+        let n = param
+            .varint_value()
+            .ok_or(AckTimingError::InvalidValue(param.id))?;
+        if n.get() > bound {
             return Err(AckTimingError::InvalidValue(param.id));
         }
         *slot = n.get();

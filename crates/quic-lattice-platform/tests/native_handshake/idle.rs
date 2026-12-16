@@ -10,7 +10,7 @@ use quic_lattice_platform::packet::{
     OwnedShortAdmission, RustlsPacketOpener, RustlsPacketSealer, ShortDispatch, ShortHeader,
     receive_v1_short_owned, seal_v1_short_in_place,
 };
-use quic_lattice_wire::{FrameRef, StreamFrameEncoder};
+use quic_lattice_wire::{FrameRef, StreamFrameEncoder, decode_max_idle_timeout};
 use transport_lattice::platform::UdpSocket;
 
 use super::Peer;
@@ -27,7 +27,15 @@ pub(super) async fn discard_after_expiry(
     let mut idle = ConnectionIdle::new(Duration::ZERO);
     let mut state = ConnectionTermination::Open;
     let pto = ms(20);
-    let deadline = |value: &ConnectionIdle| value.deadline(ms(150), ms(100), pto);
+    let local_offer = decode_max_idle_timeout(super::SERVER_PARAMS).unwrap();
+    let peer_offer =
+        decode_max_idle_timeout(server.tls.quic_transport_parameters().unwrap()).unwrap();
+    assert_eq!(peer_offer, ms(150));
+    assert_eq!(
+        decode_max_idle_timeout(client.tls.quic_transport_parameters().unwrap()).unwrap(),
+        local_offer,
+    );
+    let deadline = |value: &ConnectionIdle| value.deadline(local_offer, peer_offer, pto);
     let old = deadline(&idle).unwrap();
     let mut history = AckHistory::<8>::new();
     let server_address = rx.local_addr().unwrap();

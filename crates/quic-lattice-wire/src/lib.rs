@@ -19,6 +19,8 @@ mod flow_credit;
 pub use flow_credit::{CreditEncodeError, FlowCredit};
 mod ack_timing;
 pub use ack_timing::{AckTimingError, decode_ack_timing};
+mod idle_timeout;
+pub use idle_timeout::{IdleTimeoutError, decode_max_idle_timeout};
 mod connection_close;
 pub use connection_close::{CloseEncodeError, CloseKind, ConnectionCloseRef};
 mod transport_parameters;

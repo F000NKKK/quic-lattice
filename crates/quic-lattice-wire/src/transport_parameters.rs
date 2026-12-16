@@ -10,6 +10,13 @@ pub struct TransportParameter<'a> {
     pub value: &'a [u8],
 }
 
+impl TransportParameter<'_> {
+    pub(crate) fn varint_value(self) -> Option<VarInt> {
+        let (value, _, suffix) = VarInt::decode(self.value).ok()?;
+        suffix.is_empty().then_some(value)
+    }
+}
+
 /// A transport parameter's wire boundary could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportParameterError {

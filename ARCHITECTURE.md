@@ -107,7 +107,9 @@ and checks loss with the new estimate. The same loss entry point serves a
 time-threshold timer event. Authentication, path routing and timer scheduling
 are still driver responsibilities.
 
-The connection idle model keeps an independent deadline from the smaller
+The wire layer projects one exact `max_idle_timeout` varint from the TLS
+extension without allocation. Duplicate offers or invalid TLV boundaries
+are rejected. The connection idle model keeps an independent deadline from the smaller
 nonzero idle-timeout offer, with a floor of three current PTO intervals.
 Only a processed peer packet or the first successfully sent ack-eliciting
 packet after a receive restarts it. ACK-only sends and repeated probes do not

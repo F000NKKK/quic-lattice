@@ -40,8 +40,8 @@ pub fn decode_initial_credit(bytes: &[u8]) -> Result<InitialCredit, InitialCredi
     let mut credit = InitialCredit::default();
     let mut seen = 0u8;
     for parameter in crate::TransportParameters::new(bytes) {
-        let crate::TransportParameter { id, value } =
-            parameter.map_err(|_| InitialCreditError::Truncated)?;
+        let parameter = parameter.map_err(|_| InitialCreditError::Truncated)?;
+        let id = parameter.id;
         let slot = match id.get() {
             4 => &mut credit.max_data,
             5 => &mut credit.bidi_local,
@@ -55,11 +55,9 @@ pub fn decode_initial_credit(bytes: &[u8]) -> Result<InitialCredit, InitialCredi
         if seen & flag != 0 {
             return Err(InitialCreditError::Duplicate(id));
         }
-        let (value, _, suffix) =
-            VarInt::decode(value).map_err(|_| InitialCreditError::InvalidValue(id))?;
-        if !suffix.is_empty() {
-            return Err(InitialCreditError::InvalidValue(id));
-        }
+        let value = parameter
+            .varint_value()
+            .ok_or(InitialCreditError::InvalidValue(id))?;
         if id.get() >= 8 && value.get() > MAX_STREAM_COUNT {
             return Err(InitialCreditError::StreamCount(id));
         }

@@ -32,10 +32,10 @@ mod replay;
 #[path = "native_handshake/stream_packet.rs"]
 mod stream_packet;
 
-const CLIENT_PARAMS: &[u8] = b"\x0f\x08client00";
+const CLIENT_PARAMS: &[u8] = b"\x0f\x08client00\x01\x02\x40\x96";
 // Connection ID parameters plus initial byte/stream opening credit.
 const SERVER_PARAMS: &[u8] =
-    b"\x00\x08initial0\x0f\x08server00\x04\x01\x08\x06\x01\x04\x08\x01\x02\x0a\x01\x05\x0b\x01\x11";
+    b"\x00\x08initial0\x0f\x08server00\x04\x01\x08\x06\x01\x04\x08\x01\x02\x0a\x01\x05\x0b\x01\x11\x01\x02\x40\x64";
 
 struct ShortRound {
     sent: quic_lattice_model::SentPackets,
