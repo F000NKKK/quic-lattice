@@ -390,6 +390,51 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
         metadata: InitialDatagram,
         is_current: impl FnOnce(&T, &G) -> bool,
     ) -> Result<InitialTlsDatagram<'packet>, InitialTlsDispatchError> {
+        self.dispatch_issued_initial_tls(issued, datagram, metadata, |owner, generation, packet| {
+            if !is_current(owner.context(), generation) {
+                return Ok(None);
+            }
+            owner.receive(packet).map(Some)
+        })
+    }
+
+    /// Receive an issued-CID Initial with the selected generation's Initial
+    /// send flight. The original alias is not reopened and the original
+    /// Initial keys, receive history, and TLS session remain authoritative.
+    /// A selector miss or duplicate triggers no send-recovery callbacks.
+    pub fn receive_issued_initial_tls_with_recovery<'packet, 'space, const WIDTH: usize, G>(
+        &mut self,
+        issued: &LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        select: impl FnOnce(&T, &G) -> Option<&'space mut CryptoSendFlight>,
+        on_acked: impl FnMut(SentCryptoLong),
+        on_evidence: impl FnMut(AckEvidence),
+    ) -> Result<InitialTlsDatagram<'packet>, InitialTlsDispatchError> {
+        self.dispatch_issued_initial_tls(issued, datagram, metadata, |owner, generation, packet| {
+            let Some(flight) = select(owner.context(), generation) else {
+                return Ok(None);
+            };
+            owner
+                .receive_initial_with_recovery(packet, flight, on_acked, on_evidence)
+                .map(Some)
+        })
+    }
+
+    fn dispatch_issued_initial_tls<'packet, const WIDTH: usize, G>(
+        &mut self,
+        issued: &LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        receive: impl FnOnce(
+            &mut BufferedPendingInitialTls<S, T>,
+            &G,
+            V1LongPacketMut<'packet>,
+        ) -> Result<
+            Option<(ReceivedLongPacket<'packet>, usize)>,
+            PendingInitialTlsError,
+        >,
+    ) -> Result<InitialTlsDatagram<'packet>, InitialTlsDispatchError> {
         // The v1 original-ID minimum does not constrain a locally issued CID.
         let initial = split_client_initial(datagram, metadata.truncated, 0, |header| {
             issued.lookup(header.destination_id())
@@ -407,12 +452,11 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
             OriginalInitialRoute::Expired => return Ok(InitialTlsDatagram::Expired),
             OriginalInitialRoute::Pending(owner) => owner.context_mut(),
         };
-        if !is_current(owner.context(), &hint.generation) {
+        let Some((packet, delivered)) = receive(owner, &hint.generation, initial.packet)
+            .map_err(InitialTlsDispatchError::Continue)?
+        else {
             return Ok(InitialTlsDatagram::Refused);
-        }
-        let (packet, delivered) = owner
-            .receive(initial.packet)
-            .map_err(InitialTlsDispatchError::Continue)?;
+        };
         Ok(InitialTlsDatagram::Received(ReceivedInitialTls {
             packet,
             remaining: initial.remaining,

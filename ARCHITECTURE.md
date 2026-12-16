@@ -51,6 +51,9 @@ frame or unsent number cannot partially acknowledge an earlier frame.
 The issued-CID Handshake dispatcher can select keys, receive storage and
 the exact send flight together for the same live generation. Wrong path,
 expired or stale generation, and duplicate numbers cannot dispatch recovery.
+The issued-CID Initial dispatcher can also reconcile the exact outbound
+Initial flight while using the original route’s keys, history, and TLS state.
+It does not create another handshake or extend its original deadline.
 
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.

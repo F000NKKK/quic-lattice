@@ -449,12 +449,12 @@ async fn receive_server_flight(
         &mut Connection,
         &mut quic_lattice_model::PathAmplification,
         &mut FlightAckPeer,
-        Option<&mut IssuedAckRoute<'_>>,
+        &mut IssuedAckRoute<'_>,
     ),
 ) {
-    use quic_lattice_model::{AckRange, PacketNumbers};
+    use quic_lattice_model::PacketNumbers;
     use quic_lattice_platform::packet::{CryptoSendFlight, InitialAckSender, V1LongPacketMut};
-    use quic_lattice_wire::{AckFrameEncoder, FrameRef};
+    use quic_lattice_wire::AckFrameEncoder;
 
     let peer = to.local_addr().unwrap();
     let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
@@ -527,7 +527,6 @@ async fn receive_server_flight(
         total += delivered;
     }
     assert_eq!(total, crypto.len());
-    let mut accepted = 0;
     assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
     let prefix = V1LongPrefix::new(kind, SERVER_CID, CLIENT_CID, &[]).unwrap();
     let ack = AckFrameEncoder::new(ack.ranges(), VarInt::ZERO, None).unwrap();
@@ -573,49 +572,12 @@ async fn receive_server_flight(
     let incoming = from.recv_from(&mut wire).await.unwrap();
     assert_eq!(incoming.peer, peer);
     assert!(!incoming.truncated);
-    if let Some(route) = route_ack {
-        assert_eq!(kind, V1PacketKind::Handshake);
-        accepted = route(
-            &mut wire[..incoming.len],
-            &mut reply.server_receive,
-            &mut flight,
-        );
-        budget.receive_attributed(incoming.len as u64);
-    } else {
-        let (Some(packet), suffix) =
-            V1LongPacketMut::split_for_destination(&mut wire[..incoming.len], SERVER_CID).unwrap()
-        else {
-            panic!("long ACK targets the issued server ID");
-        };
-        assert_eq!(packet.kind(), kind);
-        assert!(suffix.is_empty());
-        let ReceivedLongPacket::New(plain) = packet
-            .receive(&mut reply.server_receive, &RustlsPacketOpener(&send.remote))
-            .unwrap()
-        else {
-            panic!("fresh authenticated long ACK");
-        };
-        let (FrameRef::Ack(frame), tail) = FrameRef::parse(plain.payload()).unwrap() else {
-            panic!("ACK, not CRYPTO");
-        };
-        assert_eq!(tail.is_empty(), kind == V1PacketKind::Handshake);
-        assert!(tail.iter().all(|&byte| byte == 0), "only Initial is padded");
-        assert_eq!(
-            frame.ranges().collect::<Vec<_>>(),
-            [AckRange {
-                smallest: 0,
-                largest: packets as u64 - 1
-            }]
-        );
-        budget.receive_attributed(incoming.len as u64);
-        flight
-            .apply_packet_acks(
-                &plain,
-                |range| accepted += range.len,
-                |evidence| assert!(evidence.newly_acked_ack_eliciting),
-            )
-            .unwrap();
-    }
+    let accepted = route_ack(
+        &mut wire[..incoming.len],
+        &mut reply.server_receive,
+        &mut flight,
+    );
+    budget.receive_attributed(incoming.len as u64);
     assert_eq!(accepted, crypto.len());
     assert_eq!(flight.last_ack_eliciting_send(), None);
 }
@@ -926,9 +888,7 @@ pub(super) async fn pending_initial_roundtrip(
             keys
         };
         let tls = client.tls.as_mut().unwrap();
-        let OriginalInitialRoute::Pending(pending) = routes.lookup(path, ORIGINAL_DCID, now) else {
-            panic!("registered server");
-        };
+        let server_initial = v1_initial_keys(provider, ORIGINAL_DCID, Side::Server).unwrap();
         let mut budget = quic_lattice_model::PathAmplification::unvalidated();
         // Credit the known valid Initial datagrams once; the shared budget
         // is not reset when the server switches packet number spaces.
@@ -945,16 +905,102 @@ pub(super) async fn pending_initial_roundtrip(
             initial_ack_client.numbers.take_next().unwrap();
         }
         initial_ack_client.path.validate_address();
-        receive_server_flight(
-            rx,
-            tx,
-            V1PacketKind::Initial,
-            pending.context().keys(),
-            client.initial.keys.as_ref().unwrap(),
-            &initial_flight,
-            (tls, &mut budget, &mut initial_ack_client, None),
-        )
-        .await;
+        {
+            let mut route_ack =
+                |wire: &mut [u8], _: &mut AckHistory<8>, flight: &mut CryptoSendFlight| {
+                    let metadata = InitialDatagram {
+                        path,
+                        now,
+                        truncated: false,
+                    };
+                    let mut untouched = [0; 1200];
+                    untouched.copy_from_slice(wire);
+                    let wrong_path = InitialDatagram {
+                        path: InitialPath {
+                            local: path.local,
+                            peer: path.local,
+                        },
+                        ..metadata
+                    };
+                    for (request, stale) in [(wrong_path, false), (metadata, true)] {
+                        let result = routes
+                            .receive_issued_initial_tls_with_recovery(
+                                &issued,
+                                &mut untouched,
+                                request,
+                                |owner, generation| {
+                                    assert!(stale, "wrong path cannot select send history");
+                                    assert!(same_generation(owner, generation));
+                                    None
+                                },
+                                |_| panic!("unadmitted ACK"),
+                                |_| panic!("unadmitted ACK"),
+                            )
+                            .unwrap();
+                        assert!(matches!(result, InitialTlsDatagram::Refused));
+                        assert_eq!(untouched.as_slice(), wire);
+                    }
+
+                    let mut accepted = 0;
+                    let mut observed = 0;
+                    let outcome = routes
+                        .receive_issued_initial_tls_with_recovery(
+                            &issued,
+                            wire,
+                            metadata,
+                            |owner, generation| {
+                                same_generation(owner, generation).then_some(&mut *flight)
+                            },
+                            |range| accepted += range.len,
+                            |ack| {
+                                assert!(ack.newly_acked_ack_eliciting);
+                                observed += 1;
+                            },
+                        )
+                        .unwrap();
+                    assert!(matches!(outcome, InitialTlsDatagram::Received(received)
+                    if !received.started && received.delivered == 0 && received.remaining.is_empty()
+                        && matches!(received.packet, ReceivedLongPacket::New(_))));
+                    assert_eq!(observed, 1);
+
+                    let duplicate = routes
+                        .receive_issued_initial_tls_with_recovery(
+                            &issued,
+                            &mut untouched,
+                            metadata,
+                            |owner, generation| {
+                                same_generation(owner, generation).then_some(&mut *flight)
+                            },
+                            |_| panic!("duplicate Initial ACK cannot retire a range"),
+                            |_| panic!("duplicate Initial ACK cannot report evidence"),
+                        )
+                        .unwrap();
+                    assert!(matches!(duplicate, InitialTlsDatagram::Received(received)
+                    if !received.started && received.delivered == 0
+                        && matches!(received.packet, ReceivedLongPacket::Duplicate)));
+                    let OriginalInitialRoute::Pending(pending) =
+                        routes.lookup(path, ORIGINAL_DCID, now)
+                    else {
+                        panic!("ACK must not replace the Initial TLS route");
+                    };
+                    assert_eq!(
+                        pending.context().history().ranges()[0].largest,
+                        count as u64
+                    );
+                    assert_eq!(routes.next_deadline(), Some(expires));
+                    accepted
+                };
+            receive_server_flight(
+                rx,
+                tx,
+                V1PacketKind::Initial,
+                &server_initial,
+                client.initial.keys.as_ref().unwrap(),
+                &initial_flight,
+                (tls, &mut budget, &mut initial_ack_client, &mut route_ack),
+            )
+            .await;
+        }
         let Some(KeyChange::Handshake {
             keys: client_handshake,
         }) = tls.write_hs(&mut Vec::new())
@@ -1085,7 +1131,7 @@ pub(super) async fn pending_initial_roundtrip(
             &server_handshake,
             &client_handshake,
             &handshake_flight,
-            (tls, &mut budget, &mut ack_client, Some(&mut route_ack)),
+            (tls, &mut budget, &mut ack_client, &mut route_ack),
         )
         .await;
         let mut finished = Vec::new();
@@ -1283,7 +1329,7 @@ pub(super) async fn pending_initial_roundtrip(
                     largest: 1
                 }]
             );
-            assert_eq!(state.history().ranges()[0].largest, (count - 1) as u64);
+            assert_eq!(state.history().ranges()[0].largest, count as u64);
         }
         let mut live = LocalConnectionIds::new(1).unwrap();
         routes

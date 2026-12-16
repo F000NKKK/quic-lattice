@@ -224,6 +224,33 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
         &mut self,
         packet: V1LongPacketMut<'packet>,
     ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
+        self.receive_in_initial(packet, BufferedRustlsCryptoReceive::feed)
+    }
+
+    /// Reconcile ACKs against the exact Initial send flight while delivering
+    /// verified CRYPTO to the original TLS session. The caller must route the
+    /// packet and match the flight to this generation before invoking this.
+    pub fn receive_initial_with_recovery<'packet>(
+        &mut self,
+        packet: V1LongPacketMut<'packet>,
+        flight: &mut CryptoSendFlight,
+        on_acked: impl FnMut(SentCryptoLong),
+        on_evidence: impl FnMut(AckEvidence),
+    ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
+        self.receive_in_initial(packet, |receive, packet, tls| {
+            receive.feed_with_recovery(packet, tls, flight, on_acked, on_evidence)
+        })
+    }
+
+    fn receive_in_initial<'packet>(
+        &mut self,
+        packet: V1LongPacketMut<'packet>,
+        feed: impl FnOnce(
+            &mut BufferedRustlsCryptoReceive<S>,
+            &OpenedLongPacket<'_>,
+            &mut Connection,
+        ) -> Result<usize, CryptoReceiveError>,
+    ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
         if self.failed {
             return Err(PendingInitialTlsError::Failed);
         }
@@ -237,7 +264,7 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
             &mut self.receive,
             &mut self.tls,
             &mut self.failed,
-            BufferedRustlsCryptoReceive::feed,
+            feed,
         )
     }
 
