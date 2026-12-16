@@ -433,8 +433,8 @@ async fn receive_server_flight(
     crypto: &[u8],
     (tls, budget): (&mut Connection, &mut quic_lattice_model::PathAmplification),
 ) {
-    use quic_lattice_model::{PacketNumbers, SentPackets};
-    use quic_lattice_platform::packet::{V1LongPacketMut, seal_tracked_crypto_v1_long};
+    use quic_lattice_model::{AckRange, PacketNumbers};
+    use quic_lattice_platform::packet::{CryptoSendFlight, V1LongPacketMut};
 
     let peer = to.local_addr().unwrap();
     let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
@@ -451,21 +451,26 @@ async fn receive_server_flight(
     let block = crypto.len().div_ceil(2).clamp(1, 950);
     let mut total = 0;
     let mut sent_bytes = 0;
-    let mut journal = SentPackets::with_exact_history(crypto.len().div_ceil(block), 0);
+    let packets = crypto.len().div_ceil(block);
+    let mut flight = match kind {
+        V1PacketKind::Initial => CryptoSendFlight::initial(packets, 0),
+        V1PacketKind::Handshake => CryptoSendFlight::handshake(packets, 0),
+        V1PacketKind::ZeroRtt => unreachable!(),
+    };
     let initial_credit = budget.remaining().unwrap();
     for (index, chunk) in crypto.chunks(block).enumerate().rev() {
         let offset = VarInt::new((index * block) as u64).unwrap();
         let mut bytes = [0x5a; 1200];
-        let packet = seal_tracked_crypto_v1_long(
-            &prefix,
-            PacketNumberWidth::Two,
-            (offset, chunk),
-            (&mut numbers, &mut journal, budget),
-            Duration::ZERO,
-            &mut bytes,
-            &RustlsPacketSealer(&send.local),
-        )
-        .unwrap();
+        let packet = flight
+            .seal(
+                &prefix,
+                PacketNumberWidth::Two,
+                (offset, chunk),
+                (&mut numbers, budget),
+                Duration::ZERO,
+                (&mut bytes, &RustlsPacketSealer(&send.local)),
+            )
+            .unwrap();
         if kind == V1PacketKind::Initial {
             assert_eq!(packet.as_bytes().len(), 1200);
         }
@@ -502,7 +507,22 @@ async fn receive_server_flight(
         total += delivered;
     }
     assert_eq!(total, crypto.len());
-    assert_eq!(journal.outstanding().len(), crypto.len().div_ceil(block));
+    let mut accepted = 0;
+    flight
+        .apply_ack(
+            [AckRange {
+                smallest: 0,
+                largest: packets as u64 - 1,
+            }]
+            .into_iter(),
+            |range| {
+                accepted += range.len;
+            },
+        )
+        .unwrap();
+    // This ACK is supplied by the fixture after all UDP deliveries.
+    assert_eq!(accepted, crypto.len());
+    assert_eq!(flight.last_ack_eliciting_send(), None);
     assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
 }
 

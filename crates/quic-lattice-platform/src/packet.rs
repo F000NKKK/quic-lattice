@@ -10,6 +10,9 @@ mod crypto_receive;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use crypto_receive::{BufferedRustlsCryptoReceive, CryptoReceiveError, RustlsCryptoReceive};
 
+mod crypto_flight;
+pub use crypto_flight::{CryptoSendFlight, RecoverableCryptoLong};
+
 mod crypto_send;
 pub use crypto_send::{
     CryptoLongPacketError, SealedCryptoLong, SentCryptoLong, TrackedCryptoLong,

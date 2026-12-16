@@ -1,0 +1,390 @@
+use core::time::Duration;
+
+use quic_lattice_model::{
+    AckEvidence, AckRange, ApplyAckError, LossAssessment, LossThresholds, PacketNumber,
+    PacketNumberWidth, PacketNumbers, PathAmplification, RecordSendError, SentPacket,
+    SentPacketReservation, SentPackets, VarInt,
+};
+use quic_lattice_wire::{V1LongPrefix, V1PacketKind};
+
+use super::{
+    CryptoLongPacketError, LongPacketSealing, SentCryptoLong, TrackedCryptoLong,
+    TrackedCryptoLongError, seal_tracked_crypto_v1_long,
+};
+
+/// Exact send and CRYPTO range history for one Initial or Handshake space.
+///
+/// The driver retains original TLS bytes. This bounded history borrows neither
+/// packet contents nor retransmission storage, and never schedules a resend.
+pub struct CryptoSendFlight {
+    space: V1PacketKind,
+    sent: SentPackets,
+    ranges: Vec<SentCryptoLong>,
+}
+
+impl CryptoSendFlight {
+    /// Reserve bounded send and skipped-number history for Initial.
+    pub fn initial(capacity: usize, gap_capacity: usize) -> Self {
+        Self::new(V1PacketKind::Initial, capacity, gap_capacity)
+    }
+
+    /// Reserve bounded send and skipped-number history for Handshake.
+    pub fn handshake(capacity: usize, gap_capacity: usize) -> Self {
+        Self::new(V1PacketKind::Handshake, capacity, gap_capacity)
+    }
+
+    fn new(space: V1PacketKind, capacity: usize, gap_capacity: usize) -> Self {
+        Self {
+            space,
+            sent: SentPackets::with_exact_history(capacity, gap_capacity),
+            ranges: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Protect a CRYPTO datagram with the selected space's allocator and keys.
+    /// The path budget is shared with other spaces on the same path.
+    pub fn seal<'packet, 'state, P: LongPacketSealing>(
+        &'state mut self,
+        prefix: &V1LongPrefix<'_>,
+        width: PacketNumberWidth,
+        chunk: (VarInt, &[u8]),
+        (numbers, path): (&mut PacketNumbers, &'state mut PathAmplification),
+        sent_at: Duration,
+        (output, protection): (&'packet mut [u8], &P),
+    ) -> Result<RecoverableCryptoLong<'packet, 'state>, TrackedCryptoLongError<P::Error>> {
+        if self.space != prefix.kind() {
+            return Err(TrackedCryptoLongError::Packet(
+                CryptoLongPacketError::WrongSpace,
+            ));
+        }
+        let packet = seal_tracked_crypto_v1_long(
+            prefix,
+            width,
+            chunk,
+            (numbers, &mut self.sent, path),
+            sent_at,
+            output,
+            protection,
+        )?;
+        Ok(RecoverableCryptoLong {
+            packet,
+            ranges: &mut self.ranges,
+        })
+    }
+
+    /// Allow a confirmed standalone ACK-only packet to advance this space's
+    /// exact history without an outstanding CRYPTO range or a PTO obligation.
+    /// The caller still reserves path allowance for the full control datagram
+    /// and commits only after UDP accepts the send.
+    pub fn reserve_ack_only(
+        &mut self,
+        packet: SentPacket,
+    ) -> Result<SentPacketReservation<'_>, RecordSendError> {
+        self.sent.reserve_ack_only_send(packet)
+    }
+
+    /// Timestamp anchor for the space's outstanding ACK-eliciting sends.
+    pub const fn last_ack_eliciting_send(&self) -> Option<Duration> {
+        self.sent.last_ack_eliciting_send()
+    }
+
+    /// Apply authenticated ACK ranges from this space, reporting only newly
+    /// acknowledged outstanding ranges. Invalid ACKs change neither history.
+    pub fn apply_ack(
+        &mut self,
+        ranges: impl Iterator<Item = AckRange> + Clone,
+        mut on_acked: impl FnMut(SentCryptoLong),
+    ) -> Result<AckEvidence, ApplyAckError> {
+        let mut lookup = RangeLookup::new(&self.ranges);
+        let evidence = self.sent.apply_ack_with_evidence(ranges, |packet| {
+            on_acked(lookup.next(packet.number));
+        })?;
+        self.keep_outstanding();
+        Ok(evidence)
+    }
+
+    /// Remove newly lost sends and report their exact CRYPTO ranges in send
+    /// order, so the driver can select the retained bytes for a new number.
+    pub fn detect_losses(
+        &mut self,
+        now: Duration,
+        thresholds: LossThresholds,
+        mut on_lost: impl FnMut(SentCryptoLong, LossAssessment),
+    ) -> Option<Duration> {
+        let mut lookup = RangeLookup::new(&self.ranges);
+        let deadline = self.sent.detect_losses(now, thresholds, |packet, cause| {
+            on_lost(lookup.next(packet.number), cause);
+        });
+        self.keep_outstanding();
+        deadline
+    }
+
+    fn keep_outstanding(&mut self) {
+        let remaining = self.sent.outstanding();
+        if self.ranges.len() == remaining.len() {
+            return;
+        }
+        let mut remaining = remaining.peekable();
+        self.ranges.retain(|range| {
+            if remaining
+                .peek()
+                .is_some_and(|packet| packet.number == range.number)
+            {
+                remaining.next();
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Both shared recovery callbacks are in ascending order. Walk one slice,
+/// without searching or shifting the range table for each notification.
+struct RangeLookup<'a>(&'a [SentCryptoLong]);
+
+impl<'a> RangeLookup<'a> {
+    fn new(ranges: &'a [SentCryptoLong]) -> Self {
+        Self(ranges)
+    }
+
+    fn next(&mut self, number: PacketNumber) -> SentCryptoLong {
+        while let Some((head, tail)) = self.0.split_first() {
+            self.0 = tail;
+            if head.number == number {
+                return *head;
+            }
+        }
+        unreachable!("every outstanding CRYPTO send has one range")
+    }
+}
+
+/// Sealed datagram with path, packet and range reservations held together.
+#[must_use = "commit only after UDP accepts the whole datagram"]
+pub struct RecoverableCryptoLong<'packet, 'state> {
+    packet: TrackedCryptoLong<'packet, 'state>,
+    ranges: &'state mut Vec<SentCryptoLong>,
+}
+
+impl RecoverableCryptoLong<'_, '_> {
+    /// Bytes to submit as one atomic UDP send.
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.packet.as_bytes()
+    }
+
+    /// Commit only after UDP acceptance. Dropping a definitely unsent draft
+    /// leaves no outstanding entry, and its number is never reused.
+    pub fn commit(self) -> SentCryptoLong {
+        let range = self.packet.commit();
+        // Reserving its journal slot also guarantees this parallel slot.
+        debug_assert!(self.ranges.len() < self.ranges.capacity());
+        self.ranges.push(range);
+        range
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, io};
+
+    #[derive(Default)]
+    struct Probe(Cell<usize>);
+
+    impl LongPacketSealing for Probe {
+        type Error = io::Error;
+
+        fn sample_len(&self) -> usize {
+            16
+        }
+        fn tag_len(&self) -> usize {
+            16
+        }
+        fn seal_payload(
+            &self,
+            _: PacketNumber,
+            _: &[u8],
+            _: &mut [u8],
+            _: &mut [u8],
+        ) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+        fn protect_header(&self, _: &[u8], _: &mut u8, _: &mut [u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn ack(first: u64, last: u64) -> AckRange {
+        AckRange {
+            smallest: first,
+            largest: last,
+        }
+    }
+
+    #[test]
+    fn separate_space_and_cancelled_draft_do_not_create_recoverable_ranges() {
+        let initial = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
+        let handshake =
+            V1LongPrefix::new(V1PacketKind::Handshake, b"server", b"client", &[]).unwrap();
+        let mut flight = CryptoSendFlight::handshake(1, 1);
+        let mut numbers = PacketNumbers::new();
+        let mut budget = PathAmplification::unvalidated();
+        budget.receive_attributed(800);
+        let mut output = [0x5a; 1200];
+        let probe = Probe::default();
+        assert!(matches!(
+            flight.seal(
+                &initial,
+                PacketNumberWidth::Two,
+                (VarInt::ZERO, b"a"),
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe)
+            ),
+            Err(TrackedCryptoLongError::Packet(
+                CryptoLongPacketError::WrongSpace
+            ))
+        ));
+        assert_eq!(probe.0.get(), 0);
+        assert_eq!(numbers.peek().unwrap().get(), 0);
+        assert_eq!(output, [0x5a; 1200]);
+        {
+            let unsent = flight
+                .seal(
+                    &handshake,
+                    PacketNumberWidth::Two,
+                    (VarInt::ZERO, b"a"),
+                    (&mut numbers, &mut budget),
+                    Duration::ZERO,
+                    (&mut output, &probe),
+                )
+                .unwrap();
+            assert!(unsent.as_bytes().len() < 1200);
+        }
+        assert_eq!(budget.remaining(), Some(2400));
+        assert!(flight.ranges.is_empty());
+        assert_eq!(flight.last_ack_eliciting_send(), None);
+        let receipt = flight
+            .seal(
+                &handshake,
+                PacketNumberWidth::Two,
+                (VarInt::ZERO, b"a"),
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        assert_eq!(receipt.number.get(), 1);
+        assert_eq!(
+            flight.apply_ack([ack(0, 1)].into_iter(), |_| unreachable!()),
+            Err(ApplyAckError::AcknowledgesUnsent)
+        );
+        assert_eq!(flight.ranges, [receipt]);
+        assert!(
+            flight
+                .apply_ack([ack(1, 1)].into_iter(), |range| assert_eq!(range, receipt))
+                .unwrap()
+                .newly_acked_ack_eliciting
+        );
+        assert!(flight.ranges.is_empty());
+        flight
+            .apply_ack([ack(1, 1)].into_iter(), |_| unreachable!())
+            .unwrap();
+    }
+
+    #[test]
+    fn reports_exact_noncontiguous_ranges_and_retries_with_a_fresh_number() {
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
+        let mut flight = CryptoSendFlight::initial(4, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut budget = PathAmplification::unvalidated();
+        budget.receive_attributed(2000);
+        let mut output = [0; 1200];
+        let probe = Probe::default();
+        let tls = b"abcdEFghiJKL";
+        let slices = [(0, 4), (4, 2), (6, 3), (9, 3)];
+        let receipts = slices.map(|(offset, len)| {
+            flight
+                .seal(
+                    &prefix,
+                    PacketNumberWidth::Two,
+                    (
+                        VarInt::new(offset as u64).unwrap(),
+                        &tls[offset..offset + len],
+                    ),
+                    (&mut numbers, &mut budget),
+                    Duration::ZERO,
+                    (&mut output, &probe),
+                )
+                .unwrap()
+                .commit()
+        });
+        let mut acked = Vec::new();
+        let evidence = flight
+            .apply_ack([ack(3, 3), ack(1, 1)].into_iter(), |range| {
+                acked.push(range)
+            })
+            .unwrap();
+        assert_eq!(acked, [receipts[1], receipts[3]]);
+        assert_eq!(
+            evidence.largest_newly_acked.unwrap().number,
+            receipts[3].number
+        );
+        let rtt = Duration::from_millis(8);
+        let thresholds = LossThresholds::from_rtt(rtt, rtt, Duration::from_millis(1));
+        let mut losses = Vec::new();
+        assert_eq!(
+            flight.detect_losses(Duration::ZERO, thresholds, |range, reason| losses
+                .push((range, reason))),
+            Some(Duration::from_millis(9))
+        );
+        assert_eq!(losses, [(receipts[0], LossAssessment::PacketThreshold)]);
+        let first = losses[0].0;
+        let start = first.offset.get() as usize;
+        let retry = flight
+            .seal(
+                &prefix,
+                PacketNumberWidth::Two,
+                (first.offset, &tls[start..start + first.len]),
+                (&mut numbers, &mut budget),
+                Duration::from_millis(1),
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        assert_eq!(
+            (retry.number.get(), retry.offset, retry.len),
+            (4, first.offset, first.len)
+        );
+        assert_eq!(
+            flight.detect_losses(Duration::from_millis(9), thresholds, |range, reason| losses
+                .push((range, reason))),
+            None
+        );
+        assert_eq!(losses[1], (receipts[2], LossAssessment::TimeThreshold));
+        assert_eq!(flight.ranges, [retry]);
+        // A late ACK for a retired packet is valid but must not retire the retry.
+        flight
+            .apply_ack([ack(0, 0)].into_iter(), |_| unreachable!())
+            .unwrap();
+        assert_eq!(flight.ranges, [retry]);
+        let control = numbers.take_next().unwrap();
+        flight
+            .reserve_ack_only(SentPacket {
+                number: control,
+                sent_at: Duration::from_millis(10),
+            })
+            .unwrap()
+            .commit();
+        let control_ack = flight
+            .apply_ack(
+                [ack(control.get(), control.get())].into_iter(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(control_ack, AckEvidence::default());
+        assert_eq!(flight.ranges, [retry]);
+    }
+}

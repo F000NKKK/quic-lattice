@@ -29,6 +29,11 @@ and one ACK-eliciting send record before sealing. Only a confirmed UDP send
 commits both and returns the exact CRYPTO offset/length for recovery. The
 caller retains the TLS output and owns congestion admission and retransmission.
 
+The optional per-space CRYPTO flight holder associates validated ACK/loss
+reports with the exact TLS byte ranges. It reuses the bounded packet journal
+and processes range metadata in linear passes; the driver still owns the
+TLS byte buffer, duplicate-range policy, and scheduling a retry.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and
