@@ -23,6 +23,8 @@ use fixture::{Peer, Scratch, flight, peers};
 #[path = "native_handshake/acks.rs"]
 mod acks;
 use acks::acknowledge_short;
+#[path = "native_handshake/idle.rs"]
+mod idle;
 #[path = "native_handshake/probe.rs"]
 mod probe;
 #[path = "native_handshake/replay.rs"]
@@ -244,11 +246,17 @@ fn admits_prepared_stream_data_and_fin_only_once_over_native_udp() {
     native_handshake(Scenario::StreamPacket);
 }
 
+#[test]
+fn refreshed_idle_deadline_discards_later_authenticated_stream_over_native_udp() {
+    native_handshake(Scenario::Idle);
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     Recovery,
     Replay,
     StreamPacket,
+    Idle,
 }
 
 fn native_handshake(scenario: Scenario) {
@@ -294,6 +302,16 @@ fn native_handshake(scenario: Scenario) {
                             &client_socket,
                             &server_socket,
                             server_credit,
+                        )
+                        .await;
+                        break;
+                    }
+                    if matches!(scenario, Scenario::Idle) {
+                        idle::discard_after_expiry(
+                            &client,
+                            &server,
+                            &client_socket,
+                            &server_socket,
                         )
                         .await;
                         break;
