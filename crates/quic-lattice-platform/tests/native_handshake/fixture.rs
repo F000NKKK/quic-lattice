@@ -456,7 +456,7 @@ async fn receive_server_flight(
         &mut IssuedAckRoute<'_>,
     ),
     probe_without_ack: bool,
-) {
+) -> quic_lattice_platform::packet::CryptoSendFlight {
     use quic_lattice_model::{
         LossAssessment, LossThresholds, PacketNumberSpace, PacketNumbers, PathRecovery, ProbePhase,
         RecoveryAction, RecoveryTimers, RttEstimator,
@@ -812,6 +812,7 @@ async fn receive_server_flight(
     }
     assert_eq!(total, crypto_len);
     assert_eq!(flight.last_ack_eliciting_send(), None);
+    flight
 }
 
 fn feed_server_crypto(
@@ -1255,13 +1256,15 @@ pub(super) async fn pending_initial_roundtrip(
             initial_ack_client.numbers.take_next().unwrap();
         }
         initial_ack_client.path.validate_address();
-        {
+        let mut saved_initial_ack = Vec::new();
+        let mut initial_flight = Some({
             let mut received_acks = 0u64;
             let mut route_ack =
                 |wire: &mut [u8],
                  _: &mut AckHistory<8>,
                  flight: &mut CryptoSendFlight,
                  on_acked: &mut dyn FnMut(SentCryptoLong)| {
+                    saved_initial_ack = wire.to_vec();
                     let metadata = InitialDatagram {
                         path,
                         now,
@@ -1357,8 +1360,8 @@ pub(super) async fn pending_initial_roundtrip(
                 (tls, &mut budget, &mut initial_ack_client, &mut route_ack),
                 case == PendingRouteCase::Probe,
             )
-            .await;
-        }
+            .await
+        });
         {
             let OriginalInitialRoute::Pending(pending) =
                 routes.lookup_mut(path, ORIGINAL_DCID, now)
@@ -1507,7 +1510,7 @@ pub(super) async fn pending_initial_roundtrip(
                 if received.delivered == 0 && matches!(received.packet, ReceivedLongPacket::Duplicate)));
             accepted
         };
-        receive_server_flight(
+        let handshake_flight = receive_server_flight(
             rx,
             tx,
             &server_handshake,
@@ -1517,6 +1520,44 @@ pub(super) async fn pending_initial_roundtrip(
             false,
         )
         .await;
+        // The server received the client's authenticated Handshake ACK above.
+        // Retiring Initial now must not consume the Handshake queue or reopen
+        // Initial state when a previously authenticated datagram arrives late.
+        use quic_lattice_model::{PathRecovery, RecoveryTimers, RttEstimator};
+        let tick = Duration::from_millis(8);
+        let mut recovery = PathRecovery::new(RttEstimator::new(tick), tick);
+        let mut timers = RecoveryTimers {
+            initial: initial_flight.as_ref().unwrap().space_timers(None),
+            handshake: handshake_flight.space_timers(None),
+            ..RecoveryTimers::default()
+        };
+        let handshake_timer = timers.handshake;
+        let old_ack = saved_initial_ack.clone();
+        let allowance = budget.remaining();
+        assert!(output.retire_long_flight(&mut initial_flight, &mut timers, &mut recovery));
+        assert!(initial_flight.is_none());
+        assert_eq!(timers.handshake, handshake_timer);
+        assert!(output.next_batch(PacketNumberSpace::Handshake).is_some());
+        assert_eq!(budget.remaining(), allowance);
+        let refused = routes
+            .receive_issued_initial_tls_with_recovery(
+                &issued,
+                &mut saved_initial_ack,
+                InitialDatagram {
+                    path,
+                    now,
+                    truncated: false,
+                },
+                |owner, generation| {
+                    assert!(same_generation(owner, generation));
+                    initial_flight.as_mut()
+                },
+                |_| panic!("retired flight cannot receive a receipt"),
+                |_| panic!("retired flight cannot receive ACK evidence"),
+            )
+            .unwrap();
+        assert!(matches!(refused, InitialTlsDatagram::Refused));
+        assert_eq!(saved_initial_ack, old_ack);
         let mut finished = Vec::new();
         assert!(matches!(
             tls.write_hs(&mut finished),
