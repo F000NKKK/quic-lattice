@@ -384,11 +384,22 @@ pub(super) async fn flight(
                 && to.source == SERVER_CID
                 && kind == V1PacketKind::Handshake
             {
-                let pending = to
-                    .original_routes
-                    .take_pending(path, ORIGINAL_DCID, Instant::now(), |owner| {
-                        *owner.context() == FIXTURE_GENERATION
-                    })
+                // Only an authenticated Handshake packet can reach this cutover.
+                let issued = <[u8; SERVER_CID.len()]>::try_from(to.source).unwrap();
+                let mut live = LocalConnectionIds::new(1).unwrap();
+                to.original_routes
+                    .promote_to_issued(
+                        path,
+                        ORIGINAL_DCID,
+                        Instant::now(),
+                        &mut live,
+                        issued,
+                        |owner| *owner.context() == FIXTURE_GENERATION,
+                    )
+                    .unwrap();
+                assert_eq!(to.original_routes.next_deadline(), None);
+                let pending = live
+                    .take_if(&issued, |owner| *owner.context() == FIXTURE_GENERATION)
                     .unwrap();
                 assert_eq!(pending.into_context(), FIXTURE_GENERATION);
             }
@@ -615,6 +626,29 @@ pub(super) async fn pending_initial_roundtrip(
         pending.context().tls().unwrap().alpn_protocol(),
         Some(b"h3".as_slice())
     );
+    // Issued capacity refusal must keep the original TLS state and its lease
+    // while the first-Initial alias is still needed for this handshake.
+    let mut full = LocalConnectionIds::new(0).unwrap();
+    assert_eq!(
+        routes.promote_to_issued(
+            path,
+            ORIGINAL_DCID,
+            now,
+            &mut full,
+            <[u8; SERVER_CID.len()]>::try_from(SERVER_CID).unwrap(),
+            |_| panic!("no issued capacity")
+        ),
+        Err(
+            quic_lattice_platform::routing::PromoteInitialRouteError::Issued(
+                quic_lattice_model::LocalConnectionIdError::Capacity,
+            )
+        )
+    );
+    assert_eq!(routes.next_deadline(), Some(expires));
+    assert!(matches!(
+        storage_pool.try_acquire(),
+        Err(PoolError::Exhausted)
+    ));
     // A verified, illegal frame fails this session rather than becoming
     // normal packet loss. Even a formerly valid packet cannot resume it.
     let mut frames = [0; 1200];

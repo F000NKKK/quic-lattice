@@ -11,7 +11,7 @@ use async_lattice::runtime::{
     race::{Either, race},
     timer::Clock,
 };
-use quic_lattice_model::V1_MAX_CONNECTION_ID_LEN;
+use quic_lattice_model::{LocalConnectionIdError, LocalConnectionIds, V1_MAX_CONNECTION_ID_LEN};
 
 use super::{
     ClientInitialError, FirstClientInitial, MIN_ORIGINAL_DCID, split_first_client_initial,
@@ -89,6 +89,39 @@ impl fmt::Display for TakeInitialRouteError {
 }
 
 impl std::error::Error for TakeInitialRouteError {}
+
+/// Refusal to move an original Initial owner to an issued route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromoteInitialRouteError {
+    /// There is no live original alias for the expected owner.
+    Original(TakeInitialRouteError),
+    /// The issued CID is already routed or the index cannot admit another.
+    Issued(LocalConnectionIdError),
+}
+
+impl From<LocalConnectionIdError> for PromoteInitialRouteError {
+    fn from(error: LocalConnectionIdError) -> Self {
+        Self::Issued(error)
+    }
+}
+
+impl fmt::Display for PromoteInitialRouteError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Original(error) => fmt::Display::fmt(error, out),
+            Self::Issued(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for PromoteInitialRouteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Original(error) => error,
+            Self::Issued(error) => error,
+        })
+    }
+}
 
 /// A temporary lookup result, before packet verification.
 #[derive(Debug, PartialEq, Eq)]
@@ -343,6 +376,30 @@ impl<T> OriginalInitialRoutes<T> {
             is_current(&entry.route)
                 .then_some(())
                 .ok_or(TakeInitialRouteError::StaleOwner)
+        })
+    }
+
+    /// Moves a live, uniquely owned route to a free locally issued CID.
+    ///
+    /// Call only after verified handshake progress makes the original alias
+    /// unnecessary. This neither authenticates a packet nor proves that the
+    /// caller may stop accepting the original Initial. Check ownership and
+    /// handshake readiness in the predicate. A refusal preserves the original
+    /// route, its permit, and its deadline; it never replaces an issued route.
+    /// On success the destination owns the same state and any embedded permit.
+    /// The original-Initial timer no longer governs it.
+    pub fn promote_to_issued<const WIDTH: usize>(
+        &mut self,
+        path: InitialPath,
+        original_id: &[u8],
+        now: Instant,
+        issued: &mut LocalConnectionIds<T, WIDTH>,
+        issued_id: [u8; WIDTH],
+        is_current: impl FnOnce(&T) -> bool,
+    ) -> Result<(), PromoteInitialRouteError> {
+        issued.try_register_with(issued_id, || {
+            self.take_pending(path, original_id, now, is_current)
+                .map_err(PromoteInitialRouteError::Original)
         })
     }
 

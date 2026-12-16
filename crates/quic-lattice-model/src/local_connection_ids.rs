@@ -54,13 +54,26 @@ impl<T, const WIDTH: usize> LocalConnectionIds<T, WIDTH> {
 
     /// Registers a locally issued ID, without replacing an earlier mapping.
     pub fn register(&mut self, id: [u8; WIDTH], route: T) -> Result<(), LocalConnectionIdError> {
+        self.try_register_with(id, || Ok(route))
+    }
+
+    /// Reserves an entry before taking ownership from another index.
+    ///
+    /// The callback is not called on a collision or at capacity. On callback
+    /// failure there is no entry, though the allocation may have grown. On
+    /// success publishing the returned value needs no further allocation.
+    pub fn try_register_with<E: From<LocalConnectionIdError>>(
+        &mut self,
+        id: [u8; WIDTH],
+        take_route: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(), E> {
         if self.routes.contains_key(&id) {
-            return Err(LocalConnectionIdError::Duplicate);
+            return Err(LocalConnectionIdError::Duplicate.into());
         }
         if self.routes.len() >= self.limit || self.routes.try_reserve(1).is_err() {
-            return Err(LocalConnectionIdError::Capacity);
+            return Err(LocalConnectionIdError::Capacity.into());
         }
-        self.routes.insert(id, route);
+        self.routes.insert(id, take_route()?);
         Ok(())
     }
 
@@ -82,10 +95,15 @@ impl<T, const WIDTH: usize> LocalConnectionIds<T, WIDTH> {
     where
         T: PartialEq,
     {
-        if self.routes.get(id) != Some(expected) {
-            return false;
+        self.take_if(id, |route| route == expected).is_some()
+    }
+
+    /// Removes and returns a route only if the caller recognizes its generation.
+    /// Supports moving unique state that cannot implement equality or be cloned.
+    pub fn take_if(&mut self, id: &[u8; WIDTH], is_current: impl FnOnce(&T) -> bool) -> Option<T> {
+        if !self.routes.get(id).is_some_and(is_current) {
+            return None;
         }
-        self.routes.remove(id);
-        true
+        self.routes.remove(id)
     }
 }

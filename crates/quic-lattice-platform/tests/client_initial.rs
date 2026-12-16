@@ -489,3 +489,94 @@ fn keep_a_datagram_completed_during_the_deadline_poll() {
         Poll::Ready(InitialWait::Expired(1))
     );
 }
+
+#[test]
+fn issued_cid_handoff_is_atomic_and_keeps_the_original_route_on_refusal() {
+    use quic_lattice_model::{LocalConnectionIdError as Cid, LocalConnectionIds};
+    use quic_lattice_platform::routing::{
+        InitialPath, OriginalInitialRoute as Alias, OriginalInitialRoutes,
+        PromoteInitialRouteError as Error, TakeInitialRouteError as Take, route_existing_v1,
+    };
+    use std::time::{Duration, Instant};
+
+    let path = InitialPath {
+        local: "[::1]:853".parse().unwrap(),
+        peer: "[::1]:10000".parse().unwrap(),
+    };
+    let other_path = InitialPath {
+        peer: "[::1]:10001".parse().unwrap(),
+        ..path
+    };
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(3);
+    let next = deadline + Duration::from_secs(1);
+    let original = b"original";
+    let cid = *b"local-id";
+    let old = *b"other-id";
+    let mut pending = OriginalInitialRoutes::new(2, 1);
+    let mut issued = LocalConnectionIds::<_, 8>::new(1).unwrap();
+    let unique = Box::new(17_u32);
+    let address = (&*unique) as *const u32;
+    pending
+        .register(path, original, now, deadline, unique)
+        .unwrap();
+    pending
+        .register(other_path, original, now, next, Box::new(99))
+        .unwrap();
+    issued.register(old, Box::new(8)).unwrap();
+
+    assert_eq!(
+        pending.promote_to_issued(path, original, now, &mut issued, old, |_| panic!(
+            "duplicate"
+        )),
+        Err(Error::Issued(Cid::Duplicate))
+    );
+    assert_eq!(
+        pending.promote_to_issued(path, original, now, &mut issued, cid, |_| panic!("full")),
+        Err(Error::Issued(Cid::Capacity))
+    );
+    assert_eq!(pending.next_deadline(), Some(deadline));
+    assert_eq!(issued.lookup(&old).map(|p| **p), Some(8));
+    assert_eq!(issued.take_if(&old, |p| **p == 8).map(|p| *p), Some(8));
+
+    assert_eq!(
+        pending.promote_to_issued(path, original, now, &mut issued, cid, |_| false),
+        Err(Error::Original(Take::StaleOwner))
+    );
+    assert_eq!(
+        pending.promote_to_issued(path, original, deadline, &mut issued, cid, |_| panic!(
+            "expired"
+        )),
+        Err(Error::Original(Take::Expired))
+    );
+    assert_eq!(
+        pending.promote_to_issued(path, b"wrong-id", now, &mut issued, cid, |_| panic!(
+            "missing"
+        )),
+        Err(Error::Original(Take::Missing))
+    );
+    assert!(issued.lookup(&cid).is_none());
+    assert_eq!(pending.next_deadline(), Some(deadline));
+    let Alias::Pending(retained) = pending.lookup(path, original, now) else {
+        panic!("refusal moved the original owner");
+    };
+    assert_eq!((&**retained) as *const u32, address);
+
+    pending
+        .promote_to_issued(path, original, now, &mut issued, cid, |p| **p == 17)
+        .unwrap();
+    assert_eq!(pending.lookup(path, original, now), Alias::Missing);
+    assert_eq!(
+        pending.lookup(other_path, original, now),
+        Alias::Pending(&Box::new(99))
+    );
+    assert_eq!(pending.next_deadline(), Some(next));
+    let (wire, length) = datagram(V1PacketKind::Handshake, &cid, &[], 20);
+    let found = route_existing_v1(&issued, &wire[..length], false)
+        .unwrap()
+        .unwrap();
+    assert_eq!((&**found) as *const u32, address);
+    assert!(issued.take_if(&cid, |p| **p == 8).is_none());
+    assert_eq!(issued.take_if(&cid, |p| **p == 17).map(|p| *p), Some(17));
+    assert!(issued.lookup(&cid).is_none());
+}
