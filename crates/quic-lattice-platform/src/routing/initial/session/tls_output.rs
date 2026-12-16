@@ -4,7 +4,7 @@ use quic_lattice_model::{
     PacketNumberSpace, PacketNumberWidth, PacketNumbers, PathAmplification, PathRecovery,
     ProbePhase, RecoveryTimers, RetainedCrypto, VarInt,
 };
-use quic_lattice_wire::V1LongPrefix;
+use quic_lattice_wire::{V1LongPrefix, V1PacketKind};
 use tls_lattice::rustls::quic::KeyChange;
 
 use crate::packet::{
@@ -26,8 +26,8 @@ pub enum LongTlsQueueProgress {
 /// Driver-owned Initial and Handshake TLS output for exactly one route.
 ///
 /// At most `slots` batches of up to `bytes_per_batch` TLS bytes can be retained.
-/// Keep one queue per route generation; dispatch timers, UDP sends and flight
-/// history remain the driver's responsibility. Drop the queue on retirement.
+/// Keep one queue per route generation; the driver owns timer dispatch, UDP
+/// sends and each flight's history. Drop the queue on retirement.
 pub struct PendingLongTlsQueue {
     slots: NonZeroUsize,
     bytes_per_batch: NonZeroUsize,
@@ -90,6 +90,37 @@ impl PendingLongTlsQueue {
             self.reclaim();
         }
         recorded
+    }
+
+    /// Draft one due TLS probe using any still-needed submitted range from
+    /// this route's queue, not its next batch of unsent output.
+    ///
+    /// The caller must pass the matching level's flight, keys and allocator,
+    /// the same route's shared path and recovery, and current timers for all
+    /// live spaces. Commit only after UDP accepts the whole datagram.
+    pub fn seal_due_probe<'packet, 'state, P: LongPacketSealing>(
+        &self,
+        prefix: (&V1LongPrefix<'_>, PacketNumberWidth),
+        send: (
+            &'state mut CryptoSendFlight,
+            &mut PacketNumbers,
+            &'state mut PathAmplification,
+        ),
+        timer: (
+            &'state mut PathRecovery,
+            RecoveryTimers,
+            ProbePhase,
+            Duration,
+        ),
+        output: (&'packet mut [u8], &P),
+    ) -> Result<Option<PendingLongTlsProbe<'packet, 'state>>, TrackedCryptoLongError<P::Error>>
+    {
+        let space = match prefix.0.kind() {
+            V1PacketKind::Initial => PacketNumberSpace::Initial,
+            V1PacketKind::Handshake => PacketNumberSpace::Handshake,
+            V1PacketKind::ZeroRtt => return Ok(None),
+        };
+        seal_due_probe_from_batches((&self.batches, space), prefix, send, timer, output)
     }
 
     fn reclaim(&mut self) {
@@ -281,12 +312,12 @@ impl PendingLongTlsOutput {
     pub fn seal_due_probe<'packet, 'state, P: LongPacketSealing>(
         &self,
         prefix: (&V1LongPrefix<'_>, PacketNumberWidth),
-        (flight, numbers, path): (
+        send: (
             &'state mut CryptoSendFlight,
             &mut PacketNumbers,
             &'state mut PathAmplification,
         ),
-        (recovery, mut timers, phase, now): (
+        timer: (
             &'state mut PathRecovery,
             RecoveryTimers,
             ProbePhase,
@@ -295,24 +326,13 @@ impl PendingLongTlsOutput {
         output: (&'packet mut [u8], &P),
     ) -> Result<Option<PendingLongTlsProbe<'packet, 'state>>, TrackedCryptoLongError<P::Error>>
     {
-        let own_timers = match self.space {
-            PacketNumberSpace::Initial => &mut timers.initial,
-            PacketNumberSpace::Handshake => &mut timers.handshake,
-            PacketNumberSpace::ApplicationData => return Ok(None),
-        };
-        *own_timers = flight.space_timers(own_timers.loss_at);
-        let Some(deadline) = recovery.next_deadline(timers, now, phase) else {
-            return Ok(None);
-        };
-        if deadline.space != self.space || self.acked == self.bytes.len() {
-            return Ok(None);
-        }
-        let Some(range) = flight.due_probe_range(deadline, now, |range| self.needs_retry(range))
-        else {
-            return Ok(None);
-        };
-        let packet = self.seal_retry(prefix, range, (flight, numbers, path), now, output)?;
-        Ok(Some(PendingLongTlsProbe { packet, recovery }))
+        seal_due_probe_from_batches(
+            (core::slice::from_ref(self), self.space),
+            prefix,
+            send,
+            timer,
+            output,
+        )
     }
 
     fn submitted(&self) -> RetainedCrypto<'_> {
@@ -325,6 +345,48 @@ impl PendingLongTlsOutput {
     pub fn take_key_change(&mut self) -> Option<KeyChange> {
         self.key_change.take()
     }
+}
+
+fn seal_due_probe_from_batches<'packet, 'state, P: LongPacketSealing>(
+    (batches, space): (&[PendingLongTlsOutput], PacketNumberSpace),
+    prefix: (&V1LongPrefix<'_>, PacketNumberWidth),
+    (flight, numbers, path): (
+        &'state mut CryptoSendFlight,
+        &mut PacketNumbers,
+        &'state mut PathAmplification,
+    ),
+    (recovery, mut timers, phase, now): (
+        &'state mut PathRecovery,
+        RecoveryTimers,
+        ProbePhase,
+        Duration,
+    ),
+    output: (&'packet mut [u8], &P),
+) -> Result<Option<PendingLongTlsProbe<'packet, 'state>>, TrackedCryptoLongError<P::Error>> {
+    let own_timers = match space {
+        PacketNumberSpace::Initial => &mut timers.initial,
+        PacketNumberSpace::Handshake => &mut timers.handshake,
+        PacketNumberSpace::ApplicationData => return Ok(None),
+    };
+    *own_timers = flight.space_timers(own_timers.loss_at);
+    let Some(deadline) = recovery.next_deadline(timers, now, phase) else {
+        return Ok(None);
+    };
+    if deadline.space != space {
+        return Ok(None);
+    }
+    let mut batch = None;
+    let range = flight.due_probe_range(deadline, now, |range| {
+        batch = batches
+            .iter()
+            .find(|batch| batch.space == space && batch.needs_retry(range));
+        batch.is_some()
+    });
+    let (Some(range), Some(batch)) = (range, batch) else {
+        return Ok(None);
+    };
+    let packet = batch.seal_retry(prefix, range, (flight, numbers, path), now, output)?;
+    Ok(Some(PendingLongTlsProbe { packet, recovery }))
 }
 
 fn bitmap_range(start: usize, end: usize) -> core::ops::RangeInclusive<usize> {
@@ -478,34 +540,36 @@ impl LongTlsDrain {
 mod tests {
     use super::*;
 
+    use quic_lattice_model::PacketNumber;
+
+    struct TestSealer;
+    impl LongPacketSealing for TestSealer {
+        type Error = std::io::Error;
+        fn sample_len(&self) -> usize {
+            16
+        }
+        fn tag_len(&self) -> usize {
+            16
+        }
+        fn seal_payload(
+            &self,
+            _: PacketNumber,
+            _: &[u8],
+            _: &mut [u8],
+            tag: &mut [u8],
+        ) -> std::io::Result<()> {
+            tag.fill(0x10);
+            Ok(())
+        }
+        fn protect_header(&self, _: &[u8], _: &mut u8, _: &mut [u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn probe_skips_an_original_packet_when_its_retry_already_confirmed_all_its_bytes() {
-        use quic_lattice_model::{AckRange, PacketNumber, RttEstimator};
+        use quic_lattice_model::{AckRange, RttEstimator};
         use quic_lattice_wire::V1PacketKind;
-
-        struct TestSealer;
-        impl LongPacketSealing for TestSealer {
-            type Error = std::io::Error;
-            fn sample_len(&self) -> usize {
-                16
-            }
-            fn tag_len(&self) -> usize {
-                16
-            }
-            fn seal_payload(
-                &self,
-                _: PacketNumber,
-                _: &[u8],
-                _: &mut [u8],
-                tag: &mut [u8],
-            ) -> std::io::Result<()> {
-                tag.fill(0x10);
-                Ok(())
-            }
-            fn protect_header(&self, _: &[u8], _: &mut u8, _: &mut [u8]) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
 
         let space = PacketNumberSpace::Initial;
         let mut drain = LongTlsDrain::new();
@@ -597,6 +661,117 @@ mod tests {
             .commit();
         assert_eq!((probe.offset, probe.len), (second.offset, second.len));
         assert!(probe.number.get() > duplicate.number.get());
+    }
+
+    #[test]
+    fn queue_seals_due_probe_from_submitted_batch_without_touching_unsent_output() {
+        use quic_lattice_model::{AckRange, RttEstimator};
+        use quic_lattice_wire::V1PacketKind;
+
+        let space = PacketNumberSpace::Initial;
+        let mut drain = LongTlsDrain::new();
+        let limit = NonZeroUsize::new(11).unwrap();
+        let mut queue = PendingLongTlsQueue::new(NonZeroUsize::new(3).unwrap(), limit);
+        for payload in [b"hello".as_slice(), b" world", b"tail"] {
+            queue
+                .stage(|budget| {
+                    drain.take(budget, |out| {
+                        out.extend_from_slice(payload);
+                        None
+                    })
+                })
+                .unwrap();
+        }
+        let mut flight = CryptoSendFlight::initial(4, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut path = PathAmplification::unvalidated();
+        path.validate_address();
+        let mut output = [0; 1200];
+        let prefix =
+            V1LongPrefix::new(V1PacketKind::Initial, b"initial0", b"sender00", &[]).unwrap();
+        let header = (&prefix, PacketNumberWidth::Two);
+        let mut first_sends = [5, 6]
+            .map(|count| {
+                queue
+                    .next_batch(space)
+                    .unwrap()
+                    .seal_next(
+                        header,
+                        NonZeroUsize::new(count).unwrap(),
+                        (&mut flight, &mut numbers, &mut path),
+                        Duration::ZERO,
+                        (&mut output, &TestSealer),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .commit()
+            })
+            .into_iter();
+        let first = first_sends.next().unwrap();
+        let second = first_sends.next().unwrap();
+        let duplicate = queue
+            .retry_batch(space, first)
+            .unwrap()
+            .seal_retry(
+                header,
+                first,
+                (&mut flight, &mut numbers, &mut path),
+                Duration::ZERO,
+                (&mut output, &TestSealer),
+            )
+            .unwrap()
+            .commit();
+        assert_ne!(first.number, duplicate.number);
+
+        flight
+            .apply_ack(
+                [AckRange {
+                    smallest: duplicate.number.get(),
+                    largest: duplicate.number.get(),
+                }]
+                .into_iter(),
+                |confirmed| assert!(queue.record_ack(space, confirmed)),
+            )
+            .unwrap();
+        assert!(queue.retry_batch(space, first).is_none());
+        assert_eq!(queue.next_batch(space).unwrap().as_bytes(), b"tail");
+
+        let tick = Duration::from_millis(8);
+        let timers = RecoveryTimers {
+            initial: flight.space_timers(None),
+            ..RecoveryTimers::default()
+        };
+        let mut recovery = PathRecovery::new(RttEstimator::new(tick), tick);
+        let phase = ProbePhase::Handshake;
+        let due = recovery
+            .next_deadline(timers, Duration::ZERO, phase)
+            .unwrap();
+        // Both originals are still outstanding in the packet journal.
+        assert_eq!(flight.due_probe_range(due, due.at, |_| true), Some(first));
+        let probe = queue
+            .seal_due_probe(
+                header,
+                (&mut flight, &mut numbers, &mut path),
+                (&mut recovery, timers, phase, due.at),
+                (&mut output, &TestSealer),
+            )
+            .unwrap()
+            .unwrap()
+            .commit();
+        assert_eq!((probe.offset, probe.len), (second.offset, second.len));
+        assert!(probe.number.get() > duplicate.number.get());
+        assert_eq!(queue.next_batch(space).unwrap().unsent_len(), 4);
+        assert!(
+            queue
+                .seal_due_probe(
+                    header,
+                    (&mut flight, &mut numbers, &mut path),
+                    (&mut recovery, timers, phase, due.at),
+                    (&mut output, &TestSealer)
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

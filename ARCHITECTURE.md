@@ -84,6 +84,9 @@ uses a new packet number and needs a free journal slot and path allowance. A
 one-datagram TLS probe draft commits its send record and advances shared
 backoff together only after UDP acceptance. Dropping an unsent draft leaves
 the timer, journal and allowance untouched; a protected number is not reused.
+The driver can draft directly from the route queue: the timer picks a live
+space and its flight picks an outstanding range across retained batches.
+The batch used for first sends is not a recovery cursor.
 
 The route feeds authenticated ACK callbacks into its batch. Only distinct
 submitted bytes count toward release, including out-of-order ACKs and
