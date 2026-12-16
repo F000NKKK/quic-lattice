@@ -510,6 +510,15 @@ fn path_allowance_tracks_native_udp_payload_at_socket_admission() {
 
 #[test]
 fn pending_route_reassembles_one_client_hello_across_udp_reads() {
+    exercise_pending_route(false);
+}
+
+#[test]
+fn pending_route_advances_authenticated_handshake_on_issued_cid() {
+    exercise_pending_route(true);
+}
+
+fn exercise_pending_route(complete: bool) {
     let mut runtime = Runtime::new().unwrap();
     let sockets = NativeProvider::new(runtime.handle().reactor().clone());
     runtime
@@ -517,8 +526,14 @@ fn pending_route_reassembles_one_client_hello_across_udp_reads() {
             let local = "127.0.0.1:0".parse().unwrap();
             let client = UdpBind::bind(&sockets, local).await.unwrap();
             let server = UdpBind::bind(&sockets, local).await.unwrap();
-            fixture::pending_initial_roundtrip(&client, &server, CLIENT_PARAMS, SERVER_PARAMS)
-                .await;
+            fixture::pending_initial_roundtrip(
+                &client,
+                &server,
+                CLIENT_PARAMS,
+                SERVER_PARAMS,
+                complete,
+            )
+            .await;
         })
         .unwrap();
 }

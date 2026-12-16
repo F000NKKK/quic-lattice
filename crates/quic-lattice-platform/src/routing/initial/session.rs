@@ -120,10 +120,10 @@ pub struct StartedBufferedPendingInitialTls<'packet, S, T> {
     pub delivered: usize,
 }
 
-/// Failure receiving an Initial on a pending route.
+/// Failure receiving a protected long packet on a pending TLS route.
 #[derive(Debug)]
 pub enum PendingInitialTlsError {
-    /// A different packet space was supplied; the session is unchanged.
+    /// Packet kind or CRYPTO storage does not match the requested receive space.
     WrongSpace,
     /// A previous CRYPTO or TLS failure requires the route to be retired.
     Failed,
@@ -136,7 +136,9 @@ pub enum PendingInitialTlsError {
 impl fmt::Display for PendingInitialTlsError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WrongSpace => out.write_str("pending Initial TLS requires an Initial packet"),
+            Self::WrongSpace => {
+                out.write_str("pending TLS receive packet or storage has the wrong space")
+            }
             Self::Failed => out.write_str("pending Initial TLS must be retired"),
             Self::Packet(error) => fmt::Display::fmt(error, out),
             Self::Receive(error) => fmt::Display::fmt(error, out),
@@ -228,20 +230,42 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
         if packet.kind() != V1PacketKind::Initial {
             return Err(PendingInitialTlsError::WrongSpace);
         }
-        let packet = packet
-            .receive(&mut self.history, &RustlsPacketOpener(&self.keys.remote))
-            .map_err(PendingInitialTlsError::Packet)?;
-        let delivered = match &packet {
-            ReceivedLongPacket::New(plain) => match self.receive.feed(plain, &mut self.tls) {
-                Ok(count) => count,
-                Err(error) => {
-                    self.failed = true;
-                    return Err(PendingInitialTlsError::Receive(error));
-                }
-            },
-            ReceivedLongPacket::Duplicate | ReceivedLongPacket::TooOld => 0,
-        };
-        Ok((packet, delivered))
+        receive_tls_packet(
+            packet,
+            &self.keys,
+            &mut self.history,
+            &mut self.receive,
+            &mut self.tls,
+            &mut self.failed,
+        )
+    }
+
+    /// Receive a routed Handshake packet in the same TLS session that consumed
+    /// Client Initial. The driver owns this connection's distinct Handshake
+    /// keys, ACK history and CRYPTO storage; it must match them to the live
+    /// route generation and enforce path and issued-CID policy before calling.
+    /// This does not retire the Initial route or admit a new connection.
+    pub fn receive_handshake<'packet, H: ReceiveWindowStorage, const ACKS: usize>(
+        &mut self,
+        packet: V1LongPacketMut<'packet>,
+        keys: &Keys,
+        history: &mut AckHistory<ACKS>,
+        receive: &mut BufferedRustlsCryptoReceive<H>,
+    ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
+        if self.failed {
+            return Err(PendingInitialTlsError::Failed);
+        }
+        if packet.kind() != V1PacketKind::Handshake || receive.space() != Space::Handshake {
+            return Err(PendingInitialTlsError::WrongSpace);
+        }
+        receive_tls_packet(
+            packet,
+            keys,
+            history,
+            receive,
+            &mut self.tls,
+            &mut self.failed,
+        )
     }
 
     /// Moves a healthy TLS session, its Initial keys and original context
@@ -249,6 +273,27 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
     pub fn into_parts(self) -> Option<(Connection, Keys, T)> {
         (!self.failed).then_some((self.tls, self.keys, self.context))
     }
+}
+
+fn receive_tls_packet<'packet, S: ReceiveWindowStorage, const ACKS: usize>(
+    packet: V1LongPacketMut<'packet>,
+    keys: &Keys,
+    history: &mut AckHistory<ACKS>,
+    receive: &mut BufferedRustlsCryptoReceive<S>,
+    tls: &mut Connection,
+    failed: &mut bool,
+) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
+    let packet = packet
+        .receive(history, &RustlsPacketOpener(&keys.remote))
+        .map_err(PendingInitialTlsError::Packet)?;
+    let delivered = match &packet {
+        ReceivedLongPacket::New(plain) => receive.feed(plain, tls).map_err(|error| {
+            *failed = true;
+            PendingInitialTlsError::Receive(error)
+        })?,
+        ReceivedLongPacket::Duplicate | ReceivedLongPacket::TooOld => 0,
+    };
+    Ok((packet, delivered))
 }
 
 #[cfg(test)]

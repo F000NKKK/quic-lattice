@@ -21,7 +21,7 @@ use rcgen::{CertifiedKey, generate_simple_self_signed};
 use std::sync::Arc;
 use tls_lattice::rustls::{
     ClientConfig, RootCertStore, RustlsClient, RustlsServer, ServerConfig, crypto, pki_types,
-    quic::{Connection, KeyChange, Keys, Side, v1_initial_keys},
+    quic::{Connection, KeyChange, Keys, Side, Space, v1_initial_keys},
 };
 use transport_lattice::platform::UdpSocket;
 
@@ -429,6 +429,7 @@ pub(super) async fn pending_initial_roundtrip(
     rx: &impl UdpSocket,
     client_params: &[u8],
     server_params: &[u8],
+    complete: bool,
 ) {
     use quic_lattice_model::ContiguousReceiveStorage;
     use quic_lattice_platform::packet::BufferedRustlsCryptoReceive;
@@ -670,23 +671,6 @@ pub(super) async fn pending_initial_roundtrip(
             ReceivedLongPacket::New(packet) => {
                 assert_eq!(packet.header().as_ptr(), base);
                 delivered_total += received.delivered;
-                if number + 1 == count {
-                    let OriginalInitialRoute::Pending(pending) =
-                        routes.lookup_mut(path, ORIGINAL_DCID, now)
-                    else {
-                        panic!("registered TLS state");
-                    };
-                    let mut response = Vec::new();
-                    pending
-                        .context_mut()
-                        .tls_mut()
-                        .unwrap()
-                        .write_hs(&mut response);
-                    assert!(
-                        !response.is_empty(),
-                        "the original TLS server produces its response"
-                    );
-                }
             }
             _ => panic!("unexpected retired packet number"),
         }
@@ -725,6 +709,162 @@ pub(super) async fn pending_initial_roundtrip(
         storage_pool.try_acquire(),
         Err(PoolError::Exhausted)
     ));
+    if complete {
+        let mut initial_flight = Vec::new();
+        let mut handshake_flight = Vec::new();
+        let server_handshake = {
+            let OriginalInitialRoute::Pending(pending) =
+                routes.lookup_mut(path, ORIGINAL_DCID, now)
+            else {
+                panic!("one caller-owned session");
+            };
+            let tls = pending.context_mut().tls_mut().unwrap();
+            let Some(KeyChange::Handshake { keys }) = tls.write_hs(&mut initial_flight) else {
+                panic!("server Initial flight provides Handshake keys");
+            };
+            assert!(matches!(
+                tls.write_hs(&mut handshake_flight),
+                Some(KeyChange::OneRtt { .. })
+            ));
+            assert!(tls.is_handshaking());
+            keys
+        };
+        let tls = client.tls.as_mut().unwrap();
+        tls.read_hs_in_space(&initial_flight, Space::Initial)
+            .unwrap();
+        let Some(KeyChange::Handshake {
+            keys: client_handshake,
+        }) = tls.write_hs(&mut Vec::new())
+        else {
+            panic!("client authenticates the server Initial flight");
+        };
+        tls.read_hs_in_space(&handshake_flight, Space::Handshake)
+            .unwrap();
+        let mut finished = Vec::new();
+        assert!(matches!(
+            tls.write_hs(&mut finished),
+            Some(KeyChange::OneRtt { .. })
+        ));
+        assert!(!finished.is_empty());
+
+        let prefix =
+            V1LongPrefix::new(V1PacketKind::Handshake, &issued_id, CLIENT_CID, &[]).unwrap();
+        let mut frames = [0; 1024];
+        let remaining = encode_crypto(VarInt::new(0).unwrap(), &finished, &mut frames)
+            .unwrap()
+            .len();
+        let frame_len = frames.len() - remaining;
+        let mut datagram = [0; 1200];
+        let len = seal_v1_long(
+            &prefix,
+            PacketNumber::new(0).unwrap(),
+            width,
+            &frames[..frame_len],
+            &mut datagram,
+            &RustlsPacketSealer(&client_handshake.local),
+        )
+        .unwrap();
+        let mut data = [0; 4096];
+        let mut bitmap = [0; 512];
+        let mut receive = RustlsCryptoReceive::handshake(&mut data, &mut bitmap).unwrap();
+        let mut history = AckHistory::<8>::new();
+        for (wrong_space, tamper, expected_delivered) in [
+            (true, false, 0),
+            (false, true, 0),
+            (false, false, finished.len()),
+            (false, false, 0),
+        ] {
+            let mut wire = datagram;
+            if tamper {
+                wire[len - 1] ^= 1;
+            }
+            tx.send_to(&wire[..len], path.local).await.unwrap();
+            let mut buf = [0; 1200];
+            let base = buf.as_ptr();
+            let meta = rx.recv_from(&mut buf).await.unwrap();
+            assert_eq!(meta.peer, path.peer);
+            let routed = route_existing_v1_long(&issued, &mut buf[..meta.len], meta.truncated)
+                .unwrap()
+                .unwrap();
+            assert_eq!(routed.route.generation(), &FIXTURE_GENERATION);
+            assert!(routed.remaining.is_empty());
+            let OriginalInitialRoute::Pending(pending) =
+                routes.lookup_mut(path, ORIGINAL_DCID, now)
+            else {
+                panic!("Handshake uses the same original owner");
+            };
+            let state = pending.context_mut();
+            if wrong_space {
+                assert!(matches!(
+                    state.receive_handshake(
+                        routed.packet,
+                        &server_handshake,
+                        &mut history,
+                        &mut server.initial.receive,
+                    ),
+                    Err(PendingInitialTlsError::WrongSpace)
+                ));
+                assert_eq!(buf[..len], datagram[..len]);
+                assert!(history.ranges().is_empty());
+                assert!(state.tls().unwrap().is_handshaking());
+                continue;
+            }
+            let result = state.receive_handshake(
+                routed.packet,
+                &server_handshake,
+                &mut history,
+                &mut receive,
+            );
+            if tamper {
+                assert!(matches!(result, Err(PendingInitialTlsError::Packet(_))));
+                assert!(history.ranges().is_empty());
+                assert!(state.tls().unwrap().is_handshaking());
+                continue;
+            }
+            let (packet, delivered) = result.unwrap();
+            assert_eq!(delivered, expected_delivered);
+            if let ReceivedLongPacket::New(plain) = packet {
+                assert_eq!(plain.header().as_ptr(), base);
+                assert!(delivered > 0);
+            } else {
+                assert!(matches!(packet, ReceivedLongPacket::Duplicate));
+            }
+            assert!(!state.tls().unwrap().is_handshaking());
+            assert_eq!(state.history().ranges()[0].largest, (count - 1) as u64);
+        }
+        let mut live = LocalConnectionIds::new(1).unwrap();
+        routes
+            .promote_to_issued(path, ORIGINAL_DCID, now, &mut live, issued_id, |owner| {
+                let state = owner.context();
+                *state.context() == FIXTURE_GENERATION
+                    && state.tls().is_some_and(|tls| !tls.is_handshaking())
+            })
+            .unwrap();
+        assert_eq!(routes.next_deadline(), None);
+        assert_eq!(
+            routes.prune_issued_initials(now, &mut issued, same_generation),
+            1
+        );
+        assert!(issued.lookup(&issued_id).is_none());
+        assert!(matches!(
+            storage_pool.try_acquire(),
+            Err(PoolError::Exhausted)
+        ));
+        let pending = live
+            .take_if(&issued_id, |owner| {
+                *owner.context().context() == FIXTURE_GENERATION
+            })
+            .unwrap();
+        let (tls, _, owner) = pending.into_context().into_parts().unwrap();
+        assert_eq!(owner, FIXTURE_GENERATION);
+        assert!(!tls.is_handshaking());
+        assert_eq!(tls.alpn_protocol(), Some(b"h3".as_slice()));
+        assert_eq!(
+            storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+            storage_address
+        );
+        return;
+    }
     let fresh_hint = issued.lookup(&issued_id).unwrap().clone();
     assert_eq!(
         routes.prune_issued_initials(now, &mut issued, |owner, hint| owner == hint),
