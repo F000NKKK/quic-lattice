@@ -933,8 +933,9 @@ pub(super) async fn pending_initial_roundtrip(
     use quic_lattice_model::ContiguousReceiveStorage;
     use quic_lattice_platform::packet::BufferedRustlsCryptoReceive;
     use quic_lattice_platform::routing::{
-        InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, OriginalInitialRoute,
-        PendingInitialTlsError,
+        InitialAdmissionError, InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError,
+        OriginalInitialRoute, PendingInitialTlsError, PromoteInitialRouteError,
+        TakeInitialRouteError,
     };
 
     let mut scratch = Scratch::new();
@@ -957,7 +958,7 @@ pub(super) async fn pending_initial_roundtrip(
     drop(probe_lease);
     let mut routes = OriginalInitialRoutes::new(1, 1);
     let issued_id = <[u8; SERVER_CID.len()]>::try_from(SERVER_CID).unwrap();
-    let mut issued = LocalConnectionIds::new(1).unwrap();
+    let mut issued = LocalConnectionIds::new(2).unwrap();
     let issued_prefix =
         V1LongPrefix::new(V1PacketKind::Initial, &issued_id, CLIENT_CID, &[]).unwrap();
     let same_generation = |owner: &u8, hint: &u8| owner == hint;
@@ -969,6 +970,7 @@ pub(super) async fn pending_initial_roundtrip(
     let expires = now + Duration::from_secs(3);
     let mut delivered_total = 0;
     let mut admissions = 0;
+    let mut admission_probe = [0; 1200];
     for (number, damage) in [(0, false), (0, false), (1, true)]
         .into_iter()
         .chain((1..count).map(|id| (id, false)))
@@ -1001,6 +1003,7 @@ pub(super) async fn pending_initial_roundtrip(
         assert_eq!(meta.peer, path.peer);
         let base = received.as_ptr();
         if admissions == 0 {
+            admission_probe.copy_from_slice(&datagram);
             let metadata = InitialDatagram {
                 path,
                 now,
@@ -1209,6 +1212,22 @@ pub(super) async fn pending_initial_roundtrip(
         Err(PoolError::Exhausted)
     ));
     if matches!(case, PendingRouteCase::Complete | PendingRouteCase::Probe) {
+        let mut live = LocalConnectionIds::new(1).unwrap();
+        assert_eq!(
+            routes.promote_issued_initial_tls(
+                now,
+                &mut issued,
+                &mut live,
+                issued_id,
+                same_generation
+            ),
+            Err(PromoteInitialRouteError::Original(
+                TakeInitialRouteError::StaleOwner
+            ))
+        );
+        assert!(live.lookup(&issued_id).is_none());
+        assert!(issued.lookup(&issued_id).is_some());
+        assert_eq!(routes.next_deadline(), Some(expires));
         use quic_lattice_model::PacketNumberSpace;
         use quic_lattice_platform::routing::{LongTlsQueueProgress, PendingLongTlsQueue};
         use std::num::NonZeroUsize;
@@ -1759,30 +1778,63 @@ pub(super) async fn pending_initial_roundtrip(
                 count as u64 + u64::from(case != PendingRouteCase::Probe)
             );
         }
-        let mut live = LocalConnectionIds::new(1).unwrap();
+        let secondary_id = [0xa7; SERVER_CID.len()];
         routes
-            .promote_to_issued(path, ORIGINAL_DCID, now, &mut live, issued_id, |owner| {
-                let state = owner.context();
-                *state.context() == FIXTURE_GENERATION
-                    && state.tls().is_some_and(|tls| !tls.is_handshaking())
-            })
+            .bind_issued_initial(
+                path,
+                ORIGINAL_DCID,
+                now,
+                &mut issued,
+                secondary_id,
+                |generation| Some(*generation),
+            )
+            .unwrap();
+        let mut unavailable = LocalConnectionIds::new(0).unwrap();
+        assert_eq!(
+            routes.promote_issued_initial_tls(
+                now,
+                &mut issued,
+                &mut unavailable,
+                issued_id,
+                |_, _| panic!("live capacity is checked before transfer")
+            ),
+            Err(PromoteInitialRouteError::Issued(
+                quic_lattice_model::LocalConnectionIdError::Capacity
+            ))
+        );
+        assert_eq!(
+            routes.promote_issued_initial_tls(now, &mut issued, &mut live, issued_id, |_, _| false),
+            Err(PromoteInitialRouteError::Original(
+                TakeInitialRouteError::StaleOwner
+            ))
+        );
+        assert_eq!(routes.next_deadline(), Some(expires));
+        assert!(issued.lookup(&issued_id).is_some());
+        assert!(issued.lookup(&secondary_id).is_some());
+        assert!(live.lookup(&issued_id).is_none());
+        assert!(matches!(
+            slots.try_open(&mut admission_probe, false, provider, |_| Some(())),
+            Err(InitialAdmissionError::Capacity(_))
+        ));
+        routes
+            .promote_issued_initial_tls(now, &mut issued, &mut live, issued_id, same_generation)
             .unwrap();
         assert_eq!(routes.next_deadline(), None);
-        assert_eq!(
-            routes.prune_issued_initials(now, &mut issued, same_generation),
-            1
-        );
         assert!(issued.lookup(&issued_id).is_none());
+        assert!(issued.lookup(&secondary_id).is_none());
         assert!(matches!(
             storage_pool.try_acquire(),
             Err(PoolError::Exhausted)
         ));
-        let pending = live
-            .take_if(&issued_id, |owner| {
-                *owner.context().context() == FIXTURE_GENERATION
-            })
+        let replacement = slots
+            .try_open(&mut admission_probe, false, provider, |_| Some(()))
+            .unwrap()
+            .expect("handoff returned the handshake permit while live TLS is still indexed");
+        drop(replacement);
+        let active = live
+            .take_if(&issued_id, |owner| *owner.context() == FIXTURE_GENERATION)
             .unwrap();
-        let (tls, _, owner) = pending.into_context().into_parts().unwrap();
+        let (tls, _, owner) = active.into_parts().unwrap();
         assert_eq!(owner, FIXTURE_GENERATION);
         assert!(!tls.is_handshaking());
         assert_eq!(tls.alpn_protocol(), Some(b"h3".as_slice()));

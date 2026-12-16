@@ -52,6 +52,11 @@ The pending TLS owner can use `wait_for_receive_with_issued` to retire expired
 original aliases and their pending issued hints together, keeping the same
 pinned receive. It does not touch the live issued-CID index.
 
+Once TLS completes, `promote_issued_initial_tls` uses that issued hint and
+the same generation to move TLS state to reserved live storage. It returns
+the handshake permit and removes the original alias and all its pending
+issued hints. A live-capacity refusal does not consume any of them.
+
 The issued-CID Handshake dispatcher can select keys, receive storage and
 the exact send flight together for the same live generation. Wrong path,
 expired or stale generation, and duplicate numbers cannot dispatch recovery.

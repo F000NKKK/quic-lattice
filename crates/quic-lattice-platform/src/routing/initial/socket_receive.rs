@@ -221,6 +221,43 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
         })
     }
 
+    /// Hand off completed server TLS using an existing issued hint. The hint
+    /// identifies the original path and the driver checks its generation.
+    /// Full or conflicting live storage leaves the pending route and hints
+    /// intact. A successful handoff reclaims all hints for that original
+    /// alias and returns the listener's handshake permit. The live entry
+    /// still owns the TLS state and receive storage; the driver owns 1-RTT
+    /// keys, path validation and application scheduling.
+    ///
+    /// An absent hint returns `Original(Missing)`; an unhealthy, incomplete
+    /// or mismatching pending owner returns `Original(StaleOwner)`.
+    pub fn promote_issued_initial_tls<const WIDTH: usize, G>(
+        &mut self,
+        now: Instant,
+        pending: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        live: &mut LocalConnectionIds<BufferedPendingInitialTls<S, T>, WIDTH>,
+        issued_id: [u8; WIDTH],
+        is_current: impl FnOnce(&T, &G) -> bool,
+    ) -> Result<(), PromoteInitialRouteError> {
+        use PromoteInitialRouteError::Original;
+        let hint = pending
+            .lookup(&issued_id)
+            .ok_or(Original(TakeInitialRouteError::Missing))?;
+        let (path, id, len) = (hint.path, hint.original_id, hint.len);
+        let original = &id[..len];
+        live.try_register_with(issued_id, || {
+            self.take_pending(path, original, now, |owner| {
+                let owner = owner.context();
+                owner.tls().is_some_and(|tls| !tls.is_handshaking())
+                    && is_current(owner.context(), &hint.generation)
+            })
+            .map(PendingInitial::into_context)
+            .map_err(Original)
+        })?;
+        pending.retain(|hint| hint.path != path || &hint.original_id[..hint.len] != original);
+        Ok(())
+    }
+
     /// Reclaim pending issued hints after original routing changes: fatal TLS
     /// failure, cancellation, or successful promotion to the separate live table.
     /// Also discard hints whose path and original ID now belong to a newer
