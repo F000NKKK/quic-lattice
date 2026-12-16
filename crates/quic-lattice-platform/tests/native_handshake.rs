@@ -419,3 +419,53 @@ fn native_handshake(scenario: Scenario) {
     assert!(client.reordered_handshake_seen());
     assert!(server.reordered_handshake_seen());
 }
+
+#[test]
+fn path_allowance_tracks_native_udp_payload_at_socket_admission() {
+    use quic_lattice_model::PathAmplification;
+
+    let mut runtime = Runtime::new().unwrap();
+    let provider = NativeProvider::new(runtime.handle().reactor().clone());
+    runtime
+        .block_on_until(Instant::now() + Duration::from_secs(3), async {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let client = UdpBind::bind(&provider, local).await.unwrap();
+            let server = UdpBind::bind(&provider, local).await.unwrap();
+            let client_addr = client.local_addr().unwrap();
+            let server_addr = server.local_addr().unwrap();
+            let mut path = PathAmplification::unvalidated();
+            let payload = [0x55; 1200];
+            let mut buffer = [0; 1200];
+
+            assert!(path.reserve(1).is_none());
+            client.send_to(&payload, server_addr).await.unwrap();
+            let received = server.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(received.peer, client_addr);
+            assert!(!received.truncated);
+            path.receive_attributed(received.len as u64);
+            assert_eq!(path.remaining(), Some(3600));
+
+            // Abandon an unsent datagram, then send the same bytes from the
+            // original receive buffer without spending the cancelled credit.
+            {
+                let _abandoned = path.reserve(1200).unwrap();
+            }
+            for _ in 0..3 {
+                let sent = path.reserve(1200).unwrap();
+                server
+                    .send_to(&buffer[..received.len], client_addr)
+                    .await
+                    .unwrap();
+                sent.commit();
+                let mut echoed = [0; 1200];
+                let reply = client.recv_from(&mut echoed).await.unwrap();
+                assert_eq!(
+                    (reply.peer, reply.len, reply.truncated),
+                    (server_addr, 1200, false)
+                );
+                assert_eq!(echoed, payload);
+            }
+            assert!(path.reserve(1).is_none());
+        })
+        .unwrap();
+}

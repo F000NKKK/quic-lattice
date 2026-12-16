@@ -33,6 +33,8 @@ pub use ack_timing::AckTiming;
 pub use rtt::{AckDelayPolicy, RttEstimator, RttSample};
 mod termination;
 pub use termination::ConnectionTermination;
+mod path_amplification;
+pub use path_amplification::{PathAmplification, PathDatagramReservation};
 mod path_recovery;
 pub use path_recovery::{AckEvent, AckRecovery, PathRecovery};
 mod recovery_timer;

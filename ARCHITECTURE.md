@@ -15,6 +15,14 @@
 - The facade re-exports these interfaces. Integration tests inject Async
   Lattice and native Transport Lattice; no production driver is selected.
 
+The per-path anti-amplification model implements the 3× UDP payload allowance
+from [RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1).
+Attribute an incoming datagram once before accounting for its packets. Preflight
+the entire outgoing datagram and debit it after confirmed socket admission;
+abandoning an unsent reservation does not spend the allowance. The caller
+owns routing, length/attribution, validation, and congestion control. A fresh
+unvalidated address pair never inherits the previous path's allowance.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before
