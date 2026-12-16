@@ -109,18 +109,54 @@ pub(super) async fn exchange(
     rx.send_to(&output, tx.local_addr().unwrap()).await.unwrap();
     reserved.commit();
     assert_eq!(allowance.remaining(), Some(2400));
-    let PathProbe::Response(response) = read_probe(client, rx, tx, &mut input).await else {
-        panic!("expected response");
+    use async_lattice::io::OwnedBuffer;
+    use quic_lattice_model::ConnectionTermination;
+    use quic_lattice_platform::packet::{
+        OwnedShortAdmission, ShortDispatch, receive_v1_short_owned,
     };
+    let read = tx.recv_from(&mut input).await.unwrap();
     assert_eq!(
-        pending.accept_authenticated_response(response, epoch.elapsed()),
+        (read.peer, read.truncated, read.len),
+        (route.1, false, DATAGRAM_SIZE)
+    );
+    let header = ShortHeader::new(client.source, PacketNumberWidth::One, false, false).unwrap();
+    let payload_ptr = input.as_ptr().wrapping_add(header.payload_offset());
+    let open = RustlsPacketOpener(&client.application.as_ref().unwrap().remote);
+    let mut history = AckHistory::<4>::new();
+    let OwnedShortAdmission::New(packet) = receive_v1_short_owned(
+        OwnedBuffer::new(&mut input[..read.len]),
+        client.source,
+        &mut history,
+        false,
+        &open,
+    )
+    .unwrap() else {
+        panic!("expected authenticated response")
+    };
+    let mut state = ConnectionTermination::Open;
+    let mut routed = None;
+    let ShortDispatch::Application(packet) = packet
+        .dispatch_path_control(
+            &mut state,
+            epoch.elapsed(),
+            Duration::from_millis(100),
+            &mut pending,
+            |proof| assert!(routed.replace(proof).is_none()),
+        )
+        .unwrap()
+    else {
+        panic!("expected the original open packet")
+    };
+    assert!(std::ptr::eq(packet.payload().as_ptr(), payload_ptr));
+    assert_eq!(
+        routed,
         Some(PathProof {
             path: route,
             minimum_mtu: true
         })
     );
     assert_eq!(
-        pending.accept_authenticated_response(response, epoch.elapsed()),
+        pending.accept_authenticated_response(token, epoch.elapsed()),
         None
     );
 }

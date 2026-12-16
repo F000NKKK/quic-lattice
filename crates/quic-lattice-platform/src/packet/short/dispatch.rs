@@ -1,9 +1,9 @@
-//! Connection termination policy for authenticated, owned short packets.
+//! Connection-control dispatch for authenticated, owned short packets.
 
 use core::{ops::Range, time::Duration};
 
-use quic_lattice_model::ConnectionTermination;
-use quic_lattice_wire::{CloseKind, ConnectionCloseRef, FrameError, FrameRef};
+use quic_lattice_model::{ConnectionTermination, PathChallenges, PathProof};
+use quic_lattice_wire::{CloseKind, ConnectionCloseRef, FrameError, FrameRef, PathProbe};
 
 use super::OwnedShortPacket;
 
@@ -53,6 +53,43 @@ impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
         now: Duration,
         pto: Duration,
     ) -> Result<ShortDispatch<B>, FrameError> {
+        self.dispatch_control(state, now, pto, None::<fn(&[u8; 8])>)
+    }
+
+    /// Surfaces proofs from matching authenticated responses in an open connection.
+    ///
+    /// Validates the whole frame sequence first. A malformed packet or a
+    /// terminal disposition cannot consume a challenge. The callback receives
+    /// each matching original send path once. The driver applies the proofs,
+    /// handles incoming challenges, and decides whether to migrate.
+    /// As with termination-only dispatch, application data keeps its owner.
+    pub fn dispatch_path_control<P: Copy + Eq, const N: usize>(
+        self,
+        state: &mut ConnectionTermination,
+        now: Duration,
+        pto: Duration,
+        challenges: &mut PathChallenges<P, N>,
+        mut on_proof: impl FnMut(PathProof<P>),
+    ) -> Result<ShortDispatch<B>, FrameError> {
+        self.dispatch_control(
+            state,
+            now,
+            pto,
+            Some(|data: &[u8; 8]| {
+                if let Some(proof) = challenges.accept_authenticated_response(data, now) {
+                    on_proof(proof);
+                }
+            }),
+        )
+    }
+
+    fn dispatch_control(
+        self,
+        state: &mut ConnectionTermination,
+        now: Duration,
+        pto: Duration,
+        mut on_response: Option<impl FnMut(&[u8; 8])>,
+    ) -> Result<ShortDispatch<B>, FrameError> {
         state.advance(now);
         if matches!(
             state,
@@ -63,6 +100,7 @@ impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
         let payload = self.payload();
         let mut rest = payload;
         let mut close = None;
+        let mut responses = None;
         while !rest.is_empty() {
             let (frame, remaining) = FrameRef::parse(rest)?;
             if let FrameRef::ConnectionClose(decoded) = frame
@@ -70,6 +108,12 @@ impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
             {
                 let end = payload.len() - remaining.len();
                 close = Some((decoded.kind, end - decoded.reason.len()..end));
+            }
+            if on_response.is_some()
+                && responses.is_none()
+                && matches!(frame, FrameRef::PathProbe(PathProbe::Response(_)))
+            {
+                responses = Some(rest);
             }
             rest = remaining;
         }
@@ -81,10 +125,20 @@ impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
                 reason,
             }));
         }
-        Ok(if state.allows_application() {
-            ShortDispatch::Application(self)
-        } else {
-            ShortDispatch::Closing
-        })
+        if !state.allows_application() {
+            return Ok(ShortDispatch::Closing);
+        }
+        // The validated suffix can be replayed without copying data or
+        // allocating an intermediate list. Ordinary packets do not replay.
+        if let (Some(mut rest), Some(on_response)) = (responses, &mut on_response) {
+            while !rest.is_empty() {
+                let (frame, remaining) = FrameRef::parse(rest).expect("frame sequence validated");
+                if let FrameRef::PathProbe(PathProbe::Response(data)) = frame {
+                    on_response(data);
+                }
+                rest = remaining;
+            }
+        }
+        Ok(ShortDispatch::Application(self))
     }
 }

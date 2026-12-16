@@ -187,4 +187,104 @@ mod tests {
         assert_eq!(close.frame().reason, b"a");
         assert_eq!(state, ConnectionTermination::Draining { until: pto * 3 });
     }
+    #[test]
+    fn path_responses_are_delivered_once_only_after_the_entire_packet_is_checked() {
+        use quic_lattice_model::{PathChallenges, PathProof};
+
+        let mut state = ConnectionTermination::Open;
+        let mut probes = PathChallenges::<_, 2>::new();
+        let pto = Duration::from_secs(1);
+        let token = *b"12345678";
+        probes
+            .reserve(4, token, 1200, Duration::ZERO, pto)
+            .unwrap()
+            .commit();
+        probes
+            .reserve(8, *b"abcdefgh", 100, Duration::ZERO, pto)
+            .unwrap()
+            .commit();
+        let invalid = authenticated(*b"\x1b12345678\x1d");
+        assert!(matches!(
+            invalid.dispatch_path_control(
+                &mut state,
+                Duration::ZERO,
+                pto,
+                &mut probes,
+                |_| panic!("incomplete packet cannot validate a path")
+            ),
+            Err(FrameError::Truncated)
+        ));
+        let mut storage = *b"\x01\x1b12345678\x1babcdefgh\x1b12345678\x00";
+        let good = OwnedShortPacket {
+            number: PacketNumber::new(0).unwrap(),
+            spin: false,
+            plaintext: OwnedBuffer::new(&mut storage[..]),
+        };
+        let base = good.payload().as_ptr();
+        let mut proofs = Vec::new();
+        let ShortDispatch::Application(owned) = good
+            .dispatch_path_control(&mut state, Duration::ZERO, pto, &mut probes, |proof| {
+                proofs.push(proof)
+            })
+            .unwrap()
+        else {
+            panic!("expected application packet")
+        };
+        assert_eq!(
+            proofs,
+            [
+                PathProof {
+                    path: 4,
+                    minimum_mtu: true
+                },
+                PathProof {
+                    path: 8,
+                    minimum_mtu: false
+                },
+            ]
+        );
+        assert!(core::ptr::eq(owned.payload().as_ptr(), base));
+        assert_eq!(
+            owned.payload(),
+            b"\x01\x1b12345678\x1babcdefgh\x1b12345678\x00"
+        );
+    }
+
+    #[test]
+    fn a_close_takes_precedence_over_a_matching_path_response() {
+        use quic_lattice_model::PathChallenges;
+        let pto = Duration::from_secs(1);
+        let token = *b"12345678";
+        for mut state in [
+            ConnectionTermination::Open,
+            ConnectionTermination::Closing { until: pto },
+        ] {
+            let mut probes = PathChallenges::<_, 1>::new();
+            probes
+                .reserve(4, token, 1200, Duration::ZERO, pto)
+                .unwrap()
+                .commit();
+            let open = state.allows_application();
+            let packet = if open {
+                authenticated(*b"\x1b12345678\x1d\x00\x00")
+            } else {
+                authenticated(*b"\x1b12345678\x00\x00\x00")
+            };
+            let dispatched = packet
+                .dispatch_path_control(&mut state, Duration::ZERO, pto, &mut probes, |_| {
+                    panic!("closed connection must not validate paths")
+                })
+                .unwrap();
+            if open {
+                assert!(matches!(dispatched, ShortDispatch::PeerClosed(_)));
+            } else {
+                assert!(matches!(dispatched, ShortDispatch::Closing));
+            }
+            assert!(
+                probes
+                    .accept_authenticated_response(&token, Duration::ZERO)
+                    .is_some()
+            );
+        }
+    }
 }

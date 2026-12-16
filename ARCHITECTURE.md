@@ -37,6 +37,11 @@ response once. A challenge smaller than 1200 bytes can validate the address
 but does not prove the minimum path MTU. Validation policy and deadlines
 remain with the driver.
 
+The owned short-packet dispatcher can emit path proofs after checking the
+whole frame sequence and giving connection close priority. It scans the
+validated suffix again only when a response is present, leaving the packet
+owner intact. The driver applies the resulting proof to its path state.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before
