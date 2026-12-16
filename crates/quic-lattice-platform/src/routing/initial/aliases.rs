@@ -258,6 +258,37 @@ impl<T> OriginalInitialRoutes<T> {
         })
     }
 
+    /// Borrows one pending connection exclusively alongside its unopened packet.
+    ///
+    /// Advance the connection only after verifying the packet with that
+    /// connection's keys for Initial. This does not move the session out
+    /// of the index, release its permit, refresh its deadline or admit a
+    /// new attempt. A missing or due alias gives no access to connection
+    /// state. Keep this borrow on the socket owner.
+    pub fn route_mut<'table, 'packet>(
+        &'table mut self,
+        path: InitialPath,
+        now: Instant,
+        datagram: &'packet mut [u8],
+        truncated: bool,
+    ) -> Result<FirstClientInitial<'packet, OriginalInitialRoute<&'table mut T>>, ClientInitialError>
+    {
+        split_first_client_initial(datagram, truncated, |header| {
+            let id = header.destination_id();
+            match self
+                .paths
+                .get_mut(&path)
+                .and_then(|aliases| aliases.iter_mut().find(|entry| entry.matches(id)))
+            {
+                Some(entry) if now < entry.deadline => {
+                    OriginalInitialRoute::Pending(&mut entry.route)
+                }
+                Some(_) => OriginalInitialRoute::Expired,
+                None => OriginalInitialRoute::Missing,
+            }
+        })
+    }
+
     /// Resolves an original Initial alias directly from borrowed ID bytes.
     pub fn lookup(&self, path: InitialPath, id: &[u8], now: Instant) -> OriginalInitialRoute<&T> {
         match self

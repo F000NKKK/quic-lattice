@@ -587,8 +587,48 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
     assert_eq!(next, original);
     let mut owners = OriginalInitialRoutes::new(1, 1);
     owners.register(path, dcid, now, deadline, pending).unwrap();
+    let mut followup = [0; V1_MIN_DATAGRAM_BYTES];
+    let followup_len = seal_v1_long(
+        &prefix,
+        PacketNumber::new(2).unwrap(),
+        PacketNumberWidth::Two,
+        &[0; 32],
+        &mut followup,
+        &RustlsPacketSealer(&keys.local),
+    )
+    .unwrap();
+    let mut damaged = followup;
+    damaged[followup_len - 1] ^= 1;
+    let packet = owners.route_mut(path, now, &mut damaged, false).unwrap();
+    let quic_lattice_platform::routing::OriginalInitialRoute::Pending(owner) = packet.context
+    else {
+        panic!("damaged bytes must still route to the existing state");
+    };
+    assert!(
+        packet
+            .packet
+            .open(PacketNumber::new(1), &RustlsPacketOpener(&keys.local))
+            .is_err()
+    );
+    assert_eq!(*owner.context(), 1);
+    let packet = owners.route_mut(path, now, &mut followup, false).unwrap();
+    let quic_lattice_platform::routing::OriginalInitialRoute::Pending(owner) = packet.context
+    else {
+        panic!("verified fragment must use the same pending state");
+    };
+    let opened = packet
+        .packet
+        .open(PacketNumber::new(1), &RustlsPacketOpener(&keys.local))
+        .unwrap();
+    assert_eq!(opened.number().get(), 2);
+    *owner.context_mut() += 1;
+    assert_eq!(owners.next_deadline(), Some(deadline));
+    assert!(matches!(
+        slots.try_route_or_open(&owners, &mut next, other, &provider, no_policy),
+        Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
+    ));
     let pending = owners
-        .take_pending(path, dcid, now, |owner| *owner.context() == 1)
+        .take_pending(path, dcid, now, |owner| *owner.context() == 2)
         .unwrap();
     assert!(
         matches!(
@@ -597,7 +637,7 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
         ),
         "transfer keeps the slot until the receiving owner consumes it"
     );
-    assert_eq!(pending.into_context(), 1);
+    assert_eq!(pending.into_context(), 2);
     let expired = slots
         .try_open(&mut next, false, &provider, |_| Some(2))
         .unwrap()

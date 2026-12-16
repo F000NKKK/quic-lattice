@@ -141,6 +141,68 @@ fn original_ids_are_scoped_to_both_addresses_and_borrow_the_datagram() {
 }
 
 #[test]
+fn live_original_initial_route_can_advance_in_place_without_retiring_its_alias() {
+    use quic_lattice_platform::routing::{
+        InitialPath, OriginalInitialRoute, OriginalInitialRoutes,
+    };
+    use std::time::{Duration, Instant};
+
+    let path = InitialPath {
+        local: "[::1]:853".parse().unwrap(),
+        peer: "[::1]:4242".parse().unwrap(),
+    };
+    let other = InitialPath {
+        peer: "[::1]:4243".parse().unwrap(),
+        ..path
+    };
+    let id = b"original";
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let mut routes = OriginalInitialRoutes::new(1, 1);
+    routes
+        .register(path, id, now, deadline, String::from("first"))
+        .unwrap();
+    let (mut bytes, length) = datagram(V1PacketKind::Initial, id, b"", 20);
+    let original = bytes;
+    let base = bytes.as_ptr();
+    for fragment in [" second", " third"] {
+        let routed = routes.route_mut(path, now, &mut bytes, false).unwrap();
+        let OriginalInitialRoute::Pending(state) = routed.context else {
+            panic!("existing route must stay registered");
+        };
+        state.push_str(fragment);
+        assert_eq!(routed.remaining.as_ptr(), base.wrapping_add(length));
+        assert_eq!(routes.next_deadline(), Some(deadline));
+    }
+    assert_eq!(bytes, original);
+    assert_eq!(
+        routes
+            .route_mut(other, now, &mut bytes, false)
+            .unwrap()
+            .context,
+        OriginalInitialRoute::Missing
+    );
+    assert_eq!(
+        routes
+            .route_mut(path, deadline, &mut bytes, false)
+            .unwrap()
+            .context,
+        OriginalInitialRoute::Expired
+    );
+    assert!(matches!(
+        routes.route_mut(path, now, &mut bytes, true),
+        Err(ClientInitialError::Truncated)
+    ));
+    assert_eq!(
+        routes
+            .take_pending(path, id, now, |state| state == "first second third")
+            .unwrap(),
+        "first second third"
+    );
+    assert_eq!(routes.next_deadline(), None);
+}
+
+#[test]
 fn original_route_errors_and_generation_safe_expiration_are_distinct() {
     use quic_lattice_platform::routing::{
         InitialPath, OriginalInitialRoute, OriginalInitialRoutes,

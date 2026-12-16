@@ -57,6 +57,11 @@ impl<T> PendingInitial<T> {
         &self.context
     }
 
+    /// Borrows connection state exclusively without returning capacity.
+    pub fn context_mut(&mut self) -> &mut T {
+        &mut self.context
+    }
+
     /// Returns capacity and moves the caller's context into the next phase.
     pub fn into_context(self) -> T {
         self.context

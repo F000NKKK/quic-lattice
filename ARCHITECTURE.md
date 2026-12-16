@@ -270,3 +270,10 @@ receive. If expiry wins, the owner can poll the same receive again without
 cancelling an in-flight backend operation. If polling the receive completed
 it as a deadline passed, the returned datagram is kept and is routed using
 the current time. No socket or task is owned by this helper.
+
+For a later Initial on a pending path, `route_mut` lends that existing
+connection and its bounded unopened packet to the socket owner. The owner
+verifies the packet before advancing the resident connection; the index
+retains the alias and its original deadline. `PendingInitial::context_mut`
+does not release admission capacity. Missing and expired routes expose no
+mutable state. This is not established-CID dispatch or an endpoint driver.
