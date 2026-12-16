@@ -152,3 +152,32 @@ fn owned_short_routing_releases_unselected_owners_without_touching_keys() {
     }
     assert_eq!(selected, 1);
 }
+
+#[test]
+fn routed_long_refuses_truncation_and_unknown_connections_without_mutation() {
+    use quic_lattice_platform::routing::route_existing_v1_long;
+    use quic_lattice_wire::V1PacketError;
+    // Initial, v1, four-byte destination, no source or token, one protected byte.
+    let known = *b"\xc0\0\0\0\x01\x04abcd\0\0\x01\xaa";
+    let mut bytes = known;
+    let mut routes = LocalConnectionIds::new(1).unwrap();
+    routes.register(*b"abcd", 10).unwrap();
+    assert!(matches!(
+        route_existing_v1_long(&routes, &mut bytes, true),
+        Err(V1PacketError::Header(HeaderError::Truncated))
+    ));
+    assert_eq!(bytes, known);
+    bytes[6..10].copy_from_slice(b"none");
+    let unknown = bytes;
+    assert!(
+        route_existing_v1_long(&routes, &mut bytes, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(bytes, unknown);
+    let routed = route_existing_v1_long(&routes, &mut bytes[..0], false);
+    assert!(matches!(
+        routed,
+        Err(V1PacketError::Header(HeaderError::Truncated))
+    ));
+}

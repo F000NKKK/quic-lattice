@@ -68,6 +68,13 @@ the endpoint's known ID width. A route is only a candidate handle, not
 an authenticated packet. Unknown IDs, truncation, zero-ID connections and
 version negotiation are left to endpoint policy; no lookup creates state.
 
+For a protected long packet on an existing connection, the route and packet
+boundary are projected together from the first prefix. Its returned destination
+ID borrows the issued table key so subsequent coalesced packets can check that
+exact ID, even when several aliases select the same connection. The first
+packet and untouched suffix remain in the receive buffer; the caller selects
+the per-space keys and admission history.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

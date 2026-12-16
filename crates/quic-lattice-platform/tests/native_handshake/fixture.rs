@@ -1,10 +1,16 @@
 //! Shared local TLS/QUIC handshake fixture; not a production connection driver.
 
+use std::alloc::Layout;
+
+use mem_materia::native::{PoolError, SlabPool};
+
+use quic_lattice_model::LocalConnectionIds;
 use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, VarInt};
 use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
     V1LongPacketMut, seal_v1_long,
 };
+use quic_lattice_platform::routing::route_existing_v1_long;
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use std::sync::Arc;
@@ -171,6 +177,9 @@ pub(super) async fn flight(
             950
         };
         let pieces = handshake.len().div_ceil(chunk);
+        let pool = SlabPool::new(Layout::from_size_align(1400, 64).unwrap(), 1).unwrap();
+        let mut routes = LocalConnectionIds::<_, 8>::new(1).unwrap();
+        routes.register(to.source.try_into().unwrap(), ()).unwrap();
         for sequence in 0..pieces {
             let index = if reordered {
                 pieces - 1 - sequence
@@ -215,23 +224,30 @@ pub(super) async fn flight(
             tx.send_to(&datagram[..len], rx.local_addr().unwrap())
                 .await
                 .unwrap();
-            let mut buffer = [0; 1400];
-            let meta = rx.recv_from(&mut buffer).await.unwrap();
+            let mut lease = pool.try_acquire().unwrap();
+            let base = lease.as_ref().as_ptr();
+            let meta = rx.recv_from(lease.as_mut()).await.unwrap();
+            let buffer = lease.as_mut();
             assert_eq!(meta.peer, tx.local_addr().unwrap());
             assert!(!meta.truncated);
             // The fixture knows the original Initial route until the
             // client's destination switches to the server's chosen ID.
-            let expected = if kind == V1PacketKind::Initial
+            let (packet, tail) = if kind == V1PacketKind::Initial
                 && from.source == CLIENT_CID
                 && from.destination == ORIGINAL_DCID
             {
-                ORIGINAL_DCID
+                let (packet, tail) =
+                    V1LongPacketMut::split_for_destination(&mut buffer[..meta.len], ORIGINAL_DCID)
+                        .unwrap();
+                (packet.expect("fixture's initial dispatch"), tail)
             } else {
-                to.source
+                let routed =
+                    route_existing_v1_long(&routes, &mut buffer[..meta.len], meta.truncated)
+                        .unwrap()
+                        .expect("datagram for the selected connection");
+                assert_eq!(routed.destination, to.source);
+                (routed.packet, routed.remaining)
             };
-            let (packet, tail) =
-                V1LongPacketMut::split_for_destination(&mut buffer[..meta.len], expected).unwrap();
-            let packet = packet.expect("datagram for the selected connection");
             assert_eq!(packet.kind(), kind);
             let ReceivedLongPacket::New(packet) = packet
                 .receive(&mut receiving.history, &RustlsPacketOpener(receiving_keys))
@@ -240,6 +256,8 @@ pub(super) async fn flight(
                 panic!("unexpected duplicate")
             };
             assert!(tail.is_empty());
+            assert_eq!(packet.header().as_ptr(), base);
+            assert!(matches!(pool.try_acquire(), Err(PoolError::Exhausted)));
             let ids = LongHeaderRef::parse(packet.header()).unwrap();
             assert_eq!(ids.source_id(), from.source);
             if kind == V1PacketKind::Initial && from.source == CLIENT_CID {
@@ -260,6 +278,8 @@ pub(super) async fn flight(
             } else {
                 assert_eq!(delivered, handshake.len());
             }
+            drop(lease);
+            assert_eq!(pool.try_acquire().unwrap().as_ref().as_ptr(), base);
         }
         sending.send_offset += handshake.len() as u64;
     }

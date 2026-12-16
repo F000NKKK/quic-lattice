@@ -336,3 +336,75 @@ fn routes_a_coalesced_long_packet_to_the_matching_destination_only() {
     assert_eq!(history.ranges()[0].largest, 4);
     assert_eq!(&buffer[..other_len], &original[..other_len]);
 }
+
+#[test]
+fn routed_long_prefix_keeps_one_exact_id_for_the_rest_of_the_datagram() {
+    use quic_lattice_model::{AckHistory, LocalConnectionIds, PacketNumber, PacketNumberWidth};
+    use quic_lattice_platform::packet::{
+        ReceivedLongPacket, RustlsPacketSealer, V1LongPacketMut, seal_v1_long,
+    };
+    use quic_lattice_platform::routing::route_existing_v1_long;
+    use quic_lattice_wire::{V1LongPrefix, V1PacketRef};
+
+    let sender = keys_for(Side::Server);
+    let receiver = keys_for(Side::Client);
+    let seal = RustlsPacketSealer(&sender.local);
+    let opener = RustlsPacketOpener(&receiver.remote);
+    let mut routes = LocalConnectionIds::<_, 5>::new(2).unwrap();
+    routes.register(*b"local", 1).unwrap();
+    routes.register(*b"alias", 1).unwrap();
+    let mut bytes = [0; 320];
+    let write = |destination, number, output: &mut [u8]| {
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, destination, b"peer", &[]).unwrap();
+        seal_v1_long(
+            &prefix,
+            PacketNumber::new(number).unwrap(),
+            PacketNumberWidth::Two,
+            &[0; 12],
+            output,
+            &seal,
+        )
+        .unwrap()
+    };
+    let first = write(b"local", 1, &mut bytes);
+    let alias = write(b"alias", 2, &mut bytes[first..]) + first;
+    let end = write(b"local", 3, &mut bytes[alias..]) + alias;
+    let original = bytes;
+    let base = bytes.as_ptr();
+    let last_offset = V1PacketRef::parse(&bytes[alias..end])
+        .unwrap()
+        .0
+        .protected_offset();
+    let routed = route_existing_v1_long(&routes, &mut bytes[..end], false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(routed.route, &1);
+    assert_eq!(routed.destination, b"local");
+    assert_eq!(routed.remaining.as_ptr(), base.wrapping_add(first));
+    assert_eq!(routed.remaining, &original[first..end]);
+    let mut history = AckHistory::<4>::new();
+    assert!(matches!(
+        routed.packet.receive(&mut history, &opener).unwrap(),
+        ReceivedLongPacket::New(_)
+    ));
+    let (other, tail) =
+        V1LongPacketMut::split_for_destination(routed.remaining, routed.destination).unwrap();
+    assert!(
+        other.is_none(),
+        "an alias is not the coalesced datagram's original ID"
+    );
+    assert_eq!(tail, &original[alias..end]);
+    let (next, rest) = V1LongPacketMut::split_for_destination(tail, routed.destination).unwrap();
+    assert!(rest.is_empty());
+    let ReceivedLongPacket::New(next) = next.unwrap().receive(&mut history, &opener).unwrap()
+    else {
+        panic!("same-ID tail packet must reach the receive space exactly once");
+    };
+    assert_eq!(next.number().get(), 3);
+    assert_eq!(
+        next.payload().as_ptr(),
+        base.wrapping_add(alias + last_offset + 2)
+    );
+    assert_eq!(history.ranges().len(), 2);
+    assert_eq!(&bytes[first..alias], &original[first..alias]);
+}

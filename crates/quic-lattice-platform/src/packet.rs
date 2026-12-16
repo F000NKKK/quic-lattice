@@ -119,7 +119,7 @@ impl<'a> V1LongPacketMut<'a> {
     /// No bytes are authenticated here. Retry and short headers use other paths.
     /// After a structural error no trustworthy packet boundary is available.
     pub fn split(datagram: &'a mut [u8]) -> Result<(Self, &'a mut [u8]), V1PacketError> {
-        let (packet, remaining, _) = Self::split_routed(datagram, None)?;
+        let (packet, remaining, _) = Self::split_projected(datagram, |_| ())?;
         Ok((packet, remaining))
     }
 
@@ -132,16 +132,16 @@ impl<'a> V1LongPacketMut<'a> {
         datagram: &'a mut [u8],
         expected: &[u8],
     ) -> Result<(Option<Self>, &'a mut [u8]), V1PacketError> {
-        let (packet, remaining, matched) = Self::split_routed(datagram, Some(expected))?;
+        let (packet, remaining, matched) = Self::split_projected(datagram, |id| id == expected)?;
         Ok((matched.then_some(packet), remaining))
     }
 
-    fn split_routed(
+    pub(crate) fn split_projected<R>(
         datagram: &'a mut [u8],
-        expected: Option<&[u8]>,
-    ) -> Result<(Self, &'a mut [u8], bool), V1PacketError> {
+        project: impl FnOnce(&[u8]) -> R,
+    ) -> Result<(Self, &'a mut [u8], R), V1PacketError> {
         let (prefix, _) = V1PacketRef::parse(datagram)?;
-        let matched = expected.is_none_or(|id| id == prefix.destination_id());
+        let route = project(prefix.destination_id());
         let (offset, kind, length) = (
             prefix.protected_offset(),
             prefix.kind(),
@@ -155,7 +155,7 @@ impl<'a> V1LongPacketMut<'a> {
                 kind,
             },
             remaining,
-            matched,
+            route,
         ))
     }
 
