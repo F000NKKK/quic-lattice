@@ -259,6 +259,10 @@ fn doh3_query_and_answer_over_authenticated_native_loopback() {
             assert_eq!(client.tls.alpn_protocol(), Some(b"h3".as_slice()));
             assert_eq!(server.tls.alpn_protocol(), Some(b"h3".as_slice()));
 
+            let _retained_handshake_keys = (
+                fixture::handshake_keys(&client),
+                fixture::handshake_keys(&server),
+            );
             let client_credit =
                 decode_initial_credit(server.tls.quic_transport_parameters().unwrap()).unwrap();
             let server_credit =

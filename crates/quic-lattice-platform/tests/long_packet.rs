@@ -340,9 +340,7 @@ fn routes_a_coalesced_long_packet_to_the_matching_destination_only() {
 #[test]
 fn routed_long_prefix_keeps_one_exact_id_for_the_rest_of_the_datagram() {
     use quic_lattice_model::{AckHistory, LocalConnectionIds, PacketNumber, PacketNumberWidth};
-    use quic_lattice_platform::packet::{
-        ReceivedLongPacket, RustlsPacketSealer, V1LongPacketMut, seal_v1_long,
-    };
+    use quic_lattice_platform::packet::{ReceivedLongPacket, RustlsPacketSealer, seal_v1_long};
     use quic_lattice_platform::routing::route_existing_v1_long;
     use quic_lattice_wire::{V1LongPrefix, V1PacketRef};
 
@@ -382,22 +380,26 @@ fn routed_long_prefix_keeps_one_exact_id_for_the_rest_of_the_datagram() {
     assert_eq!(routed.destination, b"local");
     assert_eq!(routed.remaining.as_ptr(), base.wrapping_add(first));
     assert_eq!(routed.remaining, &original[first..end]);
+    let (first_packet, mut tail) = routed.into_packets();
     let mut history = AckHistory::<4>::new();
     assert!(matches!(
-        routed.packet.receive(&mut history, &opener).unwrap(),
+        first_packet.receive(&mut history, &opener).unwrap(),
         ReceivedLongPacket::New(_)
     ));
-    let (other, tail) =
-        V1LongPacketMut::split_for_destination(routed.remaining, routed.destination).unwrap();
-    assert!(
-        other.is_none(),
-        "an alias is not the coalesced datagram's original ID"
-    );
-    assert_eq!(tail, &original[alias..end]);
-    let (next, rest) = V1LongPacketMut::split_for_destination(tail, routed.destination).unwrap();
-    assert!(rest.is_empty());
-    let ReceivedLongPacket::New(next) = next.unwrap().receive(&mut history, &opener).unwrap()
-    else {
+    use quic_lattice_platform::routing::RoutedLongTailStep;
+    assert!(matches!(
+        tail.next_long().unwrap(),
+        RoutedLongTailStep::DifferentDestination
+    ));
+    let RoutedLongTailStep::Packet(next) = tail.next_long().unwrap() else {
+        panic!("same-ID tail packet must reach the receive space");
+    };
+    assert!(tail.is_empty());
+    assert!(matches!(
+        tail.next_long().unwrap(),
+        RoutedLongTailStep::NoLongPacket
+    ));
+    let ReceivedLongPacket::New(next) = next.receive(&mut history, &opener).unwrap() else {
         panic!("same-ID tail packet must reach the receive space exactly once");
     };
     assert_eq!(next.number().get(), 3);

@@ -181,3 +181,30 @@ fn routed_long_refuses_truncation_and_unknown_connections_without_mutation() {
         Err(V1PacketError::Header(HeaderError::Truncated))
     ));
 }
+
+#[test]
+fn routed_suffix_is_discarded_after_an_undelimitable_long_packet() {
+    use quic_lattice_platform::routing::{RoutedLongTailStep, route_existing_v1_long};
+    use quic_lattice_wire::V1PacketError;
+    // A structurally bounded Initial, followed by an incomplete long prefix.
+    let mut bytes = *b"\xc0\0\0\0\x01\x04abcd\0\0\x01\xaa\xc0\0";
+    let mut routes = LocalConnectionIds::new(1).unwrap();
+    routes.register(*b"abcd", 10).unwrap();
+    let routed = route_existing_v1_long(&routes, &mut bytes, false)
+        .unwrap()
+        .unwrap();
+    let (_, mut tail) = routed.into_packets();
+    assert!(!tail.is_empty());
+    assert!(matches!(
+        tail.next_long(),
+        Err(V1PacketError::Header(HeaderError::Truncated))
+    ));
+    assert!(
+        tail.is_empty(),
+        "a structural failure leaves no trusted later boundary"
+    );
+    assert!(matches!(
+        tail.next_long().unwrap(),
+        RoutedLongTailStep::NoLongPacket
+    ));
+}

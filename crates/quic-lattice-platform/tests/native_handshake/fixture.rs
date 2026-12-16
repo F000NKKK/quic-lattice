@@ -137,6 +137,10 @@ impl Peer<'_> {
     }
 }
 
+pub(super) fn handshake_keys<'a>(peer: &'a Peer<'_>) -> &'a Keys {
+    peer.handshake.keys.as_ref().unwrap()
+}
+
 pub(super) async fn flight(
     from: &mut Peer<'_>,
     to: &mut Peer<'_>,

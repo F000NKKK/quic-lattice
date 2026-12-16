@@ -17,6 +17,7 @@ tls-rustls-aws-lc = ["quic-lattice-platform/tls-rustls-aws-lc"]
 async-lattice = { version = "=0.2.0", default-features = false, features = ["native"] }
 http-lattice-http3-wire = { git = "https://github.com/F000NKKK/http-lattice", rev = "f86012d0dbbf601d6a88207439d8c20bd0344e8d" }
 http-lattice-model = { git = "https://github.com/F000NKKK/http-lattice", rev = "f86012d0dbbf601d6a88207439d8c20bd0344e8d" }
+mem-materia = { version = "=0.2.0", default-features = false, features = ["native"] }
 quic-lattice-model = { path = "../../crates/quic-lattice-model" }
 quic-lattice-platform = { path = "../../crates/quic-lattice-platform" }
 quic-lattice-wire = { path = "../../crates/quic-lattice-wire" }

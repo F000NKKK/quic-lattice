@@ -73,7 +73,10 @@ boundary are projected together from the first prefix. Its returned destination
 ID borrows the issued table key so subsequent coalesced packets can check that
 exact ID, even when several aliases select the same connection. The first
 packet and untouched suffix remain in the receive buffer; the caller selects
-the per-space keys and admission history.
+the per-space keys and admission history. The bound suffix can skip a
+different-ID long packet with a known boundary. An undelimitable long
+packet ends that suffix. A terminal short packet must use the same exact
+ID and the selected connection's application-space keys.
 
 ## Protected stream packets
 

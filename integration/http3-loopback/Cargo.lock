@@ -286,6 +286,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "mem-materia"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce504adb5b3a95d89ee74002392d9d7880cb8f8b127cbc70c1d82730b3db00c0"
+dependencies = [
+ "mem-materia-backend-native",
+ "mem-materia-core",
+ "mem-materia-platform",
+]
+
+[[package]]
 name = "mem-materia-backend-native"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,6 +426,7 @@ dependencies = [
  "async-lattice",
  "http-lattice-http3-wire",
  "http-lattice-model",
+ "mem-materia",
  "quic-lattice-model",
  "quic-lattice-platform",
  "quic-lattice-wire",

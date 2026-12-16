@@ -17,6 +17,8 @@ use transport_lattice::{
     platform::{UdpBind, UdpSocket},
 };
 
+#[path = "native_handshake/coalesced.rs"]
+mod coalesced;
 #[path = "native_handshake/fixture.rs"]
 mod fixture;
 use fixture::{Peer, Scratch, flight, peers};
@@ -258,6 +260,11 @@ fn switches_test_udp_route_after_a_padded_authenticated_path_probe() {
     native_handshake(Scenario::Path);
 }
 
+#[test]
+fn admits_coalesced_handshake_and_application_packets_over_native_udp() {
+    native_handshake(Scenario::Coalesced);
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     Recovery,
@@ -265,6 +272,7 @@ enum Scenario {
     StreamPacket,
     Idle,
     Path,
+    Coalesced,
 }
 
 fn native_handshake(scenario: Scenario) {
@@ -322,6 +330,10 @@ fn native_handshake(scenario: Scenario) {
                             &server_socket,
                         )
                         .await;
+                        break;
+                    }
+                    if matches!(scenario, Scenario::Coalesced) {
+                        coalesced::exchange(&client, &server, &client_socket, &server_socket).await;
                         break;
                     }
                     if matches!(scenario, Scenario::Path) {
