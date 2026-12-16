@@ -249,3 +249,11 @@ A reserved slot follows the opening result into the pending TLS session.
 Dropping the result or a failed, cancelled or completed handshake returns
 capacity. The driver owns handshake deadlines, established-connection limits
 and all packet routing; this gate does not maintain a waiting queue.
+
+The client-chosen original destination ID is not a locally issued CID.
+During pre-Retry startup an endpoint may keep temporary original-Initial
+aliases scoped to the exact local/peer UDP address pair. A separate bounded
+index owns the aliases, tracks absolute handshake deadlines and rejects
+duplicate/expired registrations without disturbing existing routes. The
+first packet's framing and existing lookup borrow receive bytes. The socket
+driver schedules eviction, selects session keys and authenticates packets.

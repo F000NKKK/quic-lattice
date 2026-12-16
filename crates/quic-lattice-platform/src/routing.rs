@@ -15,6 +15,9 @@ pub use initial::{
     InitialAdmissionError, InitialHandshakeSlots, OpenClientInitialError, OpenedClientInitial,
     PendingInitial, StartInitialTlsError, StartedInitialTls, open_first_client_initial,
 };
+pub use initial::{
+    InitialPath, OriginalInitialRoute, OriginalInitialRoutes, RegisterInitialRouteError,
+};
 
 pub use crate::packet::short::{
     RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,

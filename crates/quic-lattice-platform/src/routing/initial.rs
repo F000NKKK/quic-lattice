@@ -205,3 +205,7 @@ pub use session::{StartInitialTlsError, StartedInitialTls};
 mod admission;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use admission::{InitialAdmissionError, InitialHandshakeSlots, PendingInitial};
+mod aliases;
+pub use aliases::{
+    InitialPath, OriginalInitialRoute, OriginalInitialRoutes, RegisterInitialRouteError,
+};

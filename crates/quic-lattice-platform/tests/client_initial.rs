@@ -90,3 +90,115 @@ fn first_initial_refusals_do_not_call_admission_or_mutate_bytes() {
         Err(ClientInitialError::Packet(_))
     ));
 }
+
+#[test]
+fn original_ids_are_scoped_to_both_addresses_and_borrow_the_datagram() {
+    use quic_lattice_platform::routing::{
+        InitialPath, OriginalInitialRoute, OriginalInitialRoutes,
+    };
+    use std::time::{Duration, Instant};
+
+    let a = InitialPath {
+        local: "[::1]:443".parse().unwrap(),
+        peer: "[::1]:1234".parse().unwrap(),
+    };
+    let b = InitialPath {
+        peer: "[::1]:1235".parse().unwrap(),
+        ..a
+    };
+    let c = InitialPath {
+        local: "[::1]:8443".parse().unwrap(),
+        ..a
+    };
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    let id = b"original-1234567890\0";
+    let mut routes = OriginalInitialRoutes::new(2, 1);
+    routes.register(a, id, now, later, 10).unwrap();
+    routes.register(b, id, now, later, 20).unwrap();
+    let (mut bytes, length) = datagram(V1PacketKind::Initial, id, b"", 20);
+    let expected = bytes;
+    let base = bytes.as_ptr();
+    for (path, expected_route) in [
+        (a, OriginalInitialRoute::Pending(&10)),
+        (b, OriginalInitialRoute::Pending(&20)),
+        (c, OriginalInitialRoute::Missing),
+    ] {
+        let routed = routes.route(path, now, &mut bytes, false).unwrap();
+        assert_eq!(routed.context, expected_route);
+        assert_eq!(routed.remaining.as_ptr(), base.wrapping_add(length));
+        assert_eq!(routed.remaining, &expected[length..]);
+        assert_eq!(bytes, expected);
+    }
+    assert_eq!(
+        routes.lookup(a, &id[..id.len() - 1], now),
+        OriginalInitialRoute::Missing
+    );
+    assert!(matches!(
+        routes.route(a, now, &mut bytes, true),
+        Err(ClientInitialError::Truncated)
+    ));
+}
+
+#[test]
+fn original_route_errors_and_generation_safe_expiration_are_distinct() {
+    use quic_lattice_platform::routing::{
+        InitialPath, OriginalInitialRoute, OriginalInitialRoutes,
+        RegisterInitialRouteError as Error,
+    };
+    use std::time::{Duration, Instant};
+
+    let a = InitialPath {
+        local: "127.0.0.1:443".parse().unwrap(),
+        peer: "127.0.0.1:1234".parse().unwrap(),
+    };
+    let b = InitialPath {
+        peer: "127.0.0.1:1235".parse().unwrap(),
+        ..a
+    };
+    let now = Instant::now();
+    let first = now + Duration::from_secs(1);
+    let second = first + Duration::from_secs(1);
+    let id = b"original";
+    let mut routes = OriginalInitialRoutes::new(2, 1);
+    assert!(matches!(
+        routes.register(a, b"short", now, first, 99),
+        Err(Error::InvalidDestination)
+    ));
+    assert!(matches!(
+        routes.register(a, id, now, now, 99),
+        Err(Error::Expired)
+    ));
+    routes.register(a, id, now, first, 1).unwrap();
+    assert!(matches!(
+        routes.register(a, id, now, second, 2),
+        Err(Error::Duplicate)
+    ));
+    assert!(matches!(
+        routes.register(a, b"another0", now, second, 2),
+        Err(Error::PathLimit)
+    ));
+    routes.register(b, id, now, second, 2).unwrap();
+    let c = InitialPath {
+        peer: "127.0.0.1:1236".parse().unwrap(),
+        ..a
+    };
+    assert!(matches!(
+        routes.register(c, id, now, second, 3),
+        Err(Error::ListenerLimit)
+    ));
+
+    assert_eq!(routes.lookup(a, id, first), OriginalInitialRoute::Expired);
+    assert_eq!(
+        routes.lookup(b, id, first),
+        OriginalInitialRoute::Pending(&2)
+    );
+    assert_eq!(routes.evict_expired(first), 1);
+    assert_eq!(routes.lookup(a, id, first), OriginalInitialRoute::Missing);
+    routes.register(a, id, first, second, 3).unwrap();
+    assert!(!routes.retire(a, id, &1));
+    assert!(routes.retire(a, id, &3));
+    assert!(!routes.retire(a, id, &3));
+    assert_eq!(routes.evict_expired(second), 1);
+    assert_eq!(routes.evict_expired(second), 0);
+}

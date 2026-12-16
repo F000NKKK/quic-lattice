@@ -1,6 +1,9 @@
 //! Shared local TLS/QUIC handshake fixture; not a production connection driver.
 
-use std::alloc::Layout;
+use std::{
+    alloc::Layout,
+    time::{Duration, Instant},
+};
 
 use mem_materia::native::{PoolError, SlabPool};
 
@@ -10,7 +13,8 @@ use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer, seal_v1_long,
 };
 use quic_lattice_platform::routing::{
-    InitialHandshakeSlots, PendingInitial, route_existing_v1_long,
+    InitialHandshakeSlots, InitialPath, OriginalInitialRoute, OriginalInitialRoutes,
+    PendingInitial, route_existing_v1_long,
 };
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -87,6 +91,7 @@ pub(super) fn peers<'a>(
         pending_initial: None,
         initial_slots: None,
         pending_slot: None,
+        original_routes: OriginalInitialRoutes::new(1, 1),
     };
     let server = Peer {
         tls: None,
@@ -98,6 +103,7 @@ pub(super) fn peers<'a>(
         pending_initial: Some((crypto, server, server_params.to_vec())),
         initial_slots: Some(InitialHandshakeSlots::new(1)),
         pending_slot: None,
+        original_routes: OriginalInitialRoutes::new(1, 1),
     };
     (client, server)
 }
@@ -132,6 +138,7 @@ pub(super) struct Peer<'a> {
     pending_initial: Option<(Arc<crypto::CryptoProvider>, RustlsServer, Vec<u8>)>,
     initial_slots: Option<InitialHandshakeSlots>,
     pending_slot: Option<PendingInitial<()>>,
+    original_routes: OriginalInitialRoutes<()>,
 }
 
 impl Peer<'_> {
@@ -192,16 +199,11 @@ pub(super) async fn flight(
         };
         let pieces = handshake.len().div_ceil(chunk);
         let pool = SlabPool::new(Layout::from_size_align(1400, 64).unwrap(), 1).unwrap();
-        let mut routes = LocalConnectionIds::<_, 8>::new(2).unwrap();
+        let mut routes = LocalConnectionIds::<_, 8>::new(1).unwrap();
         routes.register(to.source.try_into().unwrap(), ()).unwrap();
         let original_route = kind == V1PacketKind::Initial
             && from.source == CLIENT_CID
             && from.destination == ORIGINAL_DCID;
-        if original_route && receiving.keys.is_some() {
-            routes
-                .register(ORIGINAL_DCID.try_into().unwrap(), ())
-                .unwrap();
-        }
         for sequence in 0..pieces {
             let index = if reordered {
                 pieces - 1 - sequence
@@ -252,6 +254,11 @@ pub(super) async fn flight(
             let buffer = lease.as_mut();
             assert_eq!(meta.peer, tx.local_addr().unwrap());
             assert!(!meta.truncated);
+            let path = InitialPath {
+                local: rx.local_addr().unwrap(),
+                peer: meta.peer,
+            };
+            let now = Instant::now();
             // The fixture knows the original Initial route until the
             // client's destination switches to the server's chosen ID.
             let (packet, tail, delivered) = if original_route && receiving.keys.is_none() {
@@ -279,26 +286,34 @@ pub(super) async fn flight(
                 to.pending_slot = Some(pending);
                 to.tls = Some(started.tls);
                 assert_eq!(receiving.history.record(packet.number()), AckAdmission::New);
-                routes
-                    .register(ORIGINAL_DCID.try_into().unwrap(), ())
+                to.original_routes
+                    .register(path, ORIGINAL_DCID, now, now + Duration::from_secs(3), ())
                     .unwrap();
                 receiving.keys = Some(keys);
                 (packet, tail, Some(started.delivered))
             } else {
-                let routed =
-                    route_existing_v1_long(&routes, &mut buffer[..meta.len], meta.truncated)
-                        .unwrap()
-                        .expect("datagram for the selected connection");
-                assert_eq!(routed.destination, from.destination);
+                let (packet, remaining) = if original_route {
+                    let routed = to
+                        .original_routes
+                        .route(path, now, &mut buffer[..meta.len], meta.truncated)
+                        .unwrap();
+                    assert_eq!(routed.context, OriginalInitialRoute::Pending(&()));
+                    (routed.packet, routed.remaining)
+                } else {
+                    let routed =
+                        route_existing_v1_long(&routes, &mut buffer[..meta.len], meta.truncated)
+                            .unwrap()
+                            .expect("datagram for the selected connection");
+                    assert_eq!(routed.destination, from.destination);
+                    (routed.packet, routed.remaining)
+                };
                 let opener = RustlsPacketOpener(&receiving.keys.as_ref().unwrap().remote);
-                let ReceivedLongPacket::New(packet) = routed
-                    .packet
-                    .receive(&mut receiving.history, &opener)
-                    .unwrap()
+                let ReceivedLongPacket::New(packet) =
+                    packet.receive(&mut receiving.history, &opener).unwrap()
                 else {
                     panic!("unexpected duplicate")
                 };
-                (packet, routed.remaining, None)
+                (packet, remaining, None)
             };
             assert_eq!(packet.kind(), kind);
             assert!(tail.is_empty());
@@ -324,6 +339,7 @@ pub(super) async fn flight(
             });
             if !to.tls.as_ref().unwrap().is_handshaking() {
                 to.pending_slot = None;
+                to.original_routes.retire(path, ORIGINAL_DCID, &());
             }
             if !reordered {
                 assert_eq!(delivered, data.len());
