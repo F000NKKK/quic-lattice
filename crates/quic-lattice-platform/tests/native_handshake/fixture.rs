@@ -455,7 +455,7 @@ async fn receive_server_flight(
     probe_without_ack: bool,
 ) {
     use quic_lattice_model::{
-        LossAssessment, LossThresholds, PacketNumberSpace, PacketNumbers, ProbePhase,
+        LossAssessment, LossThresholds, PacketNumberSpace, PacketNumbers, PathRecovery, ProbePhase,
         RecoveryAction, RecoveryTimers, RttEstimator,
     };
     use quic_lattice_platform::packet::{
@@ -485,9 +485,10 @@ async fn receive_server_flight(
     let mut sent_bytes = 0;
     let packets = crypto_len.div_ceil(block);
     let mut flight = match kind {
-        V1PacketKind::Initial => {
-            CryptoSendFlight::initial(packets + usize::from(probe_without_ack), 1)
-        }
+        V1PacketKind::Initial => CryptoSendFlight::initial(
+            packets + usize::from(probe_without_ack),
+            1 + usize::from(probe_without_ack),
+        ),
         V1PacketKind::Handshake => CryptoSendFlight::handshake(packets, 0),
         V1PacketKind::ZeroRtt => unreachable!(),
     };
@@ -626,35 +627,86 @@ async fn receive_server_flight(
     assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
     if let Some(first) = skipped {
         let rtt = Duration::from_millis(8);
-        let (lost, retry_at) = if probe_without_ack {
-            let timers = RecoveryTimers {
+        let mut output = [0; 1200];
+        let sealer = RustlsPacketSealer(&send.local);
+        let (receipt, retry_at, credit_before_retry) = if probe_without_ack {
+            let credit = budget.remaining().unwrap();
+            let view = |flight: &CryptoSendFlight| RecoveryTimers {
                 initial: flight.space_timers(None),
                 ..RecoveryTimers::default()
             };
-            let deadline = timers
-                .next_deadline(
-                    Duration::ZERO,
-                    &RttEstimator::new(rtt),
-                    rtt,
-                    ProbePhase::Handshake,
-                    0,
-                )
+            let phase = ProbePhase::Handshake;
+            let mut recovery = PathRecovery::new(RttEstimator::new(rtt), rtt);
+            let timers = view(&flight);
+            let deadline = recovery
+                .next_deadline(timers, Duration::ZERO, phase)
                 .unwrap();
             assert_eq!(deadline.action, RecoveryAction::Probe);
+            let header = (&prefix, PacketNumberWidth::Two);
             assert!(
-                flight
-                    .due_probe_range(deadline, deadline.at - Duration::from_millis(1), |_| true)
+                flight_bytes
+                    .seal_due_probe(
+                        header,
+                        (&mut flight, &mut numbers, budget),
+                        (
+                            &mut recovery,
+                            timers,
+                            phase,
+                            deadline.at - Duration::from_millis(1)
+                        ),
+                        (&mut output, &sealer),
+                    )
+                    .unwrap()
                     .is_none()
             );
-            let probe = flight
-                .due_probe_range(deadline, deadline.at, |range| {
-                    flight_bytes
-                        .retained()
-                        .range(range.offset, range.len)
-                        .is_some()
-                })
+            {
+                let draft = flight_bytes
+                    .seal_due_probe(
+                        header,
+                        (&mut flight, &mut numbers, budget),
+                        (&mut recovery, timers, phase, deadline.at),
+                        (&mut output, &sealer),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(draft.as_bytes().len(), 1200);
+            }
+            assert_eq!(budget.remaining(), Some(credit));
+            assert_eq!(
+                recovery.next_deadline(view(&flight), deadline.at, phase),
+                Some(deadline)
+            );
+            let probe = flight_bytes
+                .seal_due_probe(
+                    header,
+                    (&mut flight, &mut numbers, budget),
+                    (&mut recovery, timers, phase, deadline.at),
+                    (&mut output, &sealer),
+                )
+                .unwrap()
                 .unwrap();
-            (probe, deadline.at)
+            assert_eq!(probe.as_bytes().len(), 1200);
+            from.send_to(probe.as_bytes(), peer).await.unwrap();
+            let receipt = probe.commit();
+            assert_eq!(
+                recovery
+                    .next_deadline(view(&flight), deadline.at, phase)
+                    .unwrap()
+                    .at,
+                deadline.at + deadline.at * 2
+            );
+            assert!(
+                flight_bytes
+                    .seal_due_probe(
+                        header,
+                        (&mut flight, &mut numbers, budget),
+                        (&mut recovery, timers, phase, deadline.at),
+                        (&mut output, &sealer),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            (receipt, deadline.at, credit)
         } else {
             assert_eq!(
                 relay_flight_ack(
@@ -686,29 +738,27 @@ async fn receive_server_flight(
                     )
                     .is_none()
             );
-            (
-                lost.expect("authenticated ACK made the first range eligible"),
-                retry_at,
-            )
+            let lost = lost.expect("authenticated ACK made the first range eligible");
+            assert_eq!(lost, first);
+            let credit = budget.remaining().unwrap();
+            let packet = flight_bytes
+                .seal_retry(
+                    (&prefix, PacketNumberWidth::Two),
+                    lost,
+                    (&mut flight, &mut numbers, budget),
+                    retry_at,
+                    (&mut output, &sealer),
+                )
+                .unwrap();
+            assert_eq!(packet.as_bytes().len(), 1200);
+            from.send_to(packet.as_bytes(), peer).await.unwrap();
+            (packet.commit(), retry_at, credit)
         };
-        assert_eq!(lost, first);
-        assert!(!flight_bytes.is_reclaimable());
-        let credit_before_retry = budget.remaining().unwrap();
-        let mut output = [0; 1200];
-        let packet = flight_bytes
-            .seal_retry(
-                (&prefix, PacketNumberWidth::Two),
-                lost,
-                (&mut flight, &mut numbers, budget),
-                retry_at,
-                (&mut output, &RustlsPacketSealer(&send.local)),
-            )
-            .unwrap();
-        assert_eq!(packet.as_bytes().len(), 1200);
-        from.send_to(packet.as_bytes(), peer).await.unwrap();
-        let receipt = packet.commit();
         assert_eq!((receipt.offset, receipt.len), (first.offset, first.len));
-        assert_eq!(receipt.number.get(), 1 + packets as u64);
+        assert_eq!(
+            receipt.number.get(),
+            1 + packets as u64 + u64::from(probe_without_ack)
+        );
         assert_eq!(flight_bytes.unsent_len(), 0);
         assert_eq!(budget.remaining(), Some(credit_before_retry - 1200));
         let mut input = [0; 1200];

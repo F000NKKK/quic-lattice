@@ -1,7 +1,8 @@
 use core::{fmt, num::NonZeroUsize, time::Duration};
 
 use quic_lattice_model::{
-    PacketNumberSpace, PacketNumberWidth, PacketNumbers, PathAmplification, RetainedCrypto, VarInt,
+    PacketNumberSpace, PacketNumberWidth, PacketNumbers, PathAmplification, PathRecovery,
+    ProbePhase, RecoveryTimers, RetainedCrypto, VarInt,
 };
 use quic_lattice_wire::V1LongPrefix;
 use tls_lattice::rustls::quic::KeyChange;
@@ -268,6 +269,52 @@ impl PendingLongTlsOutput {
         )
     }
 
+    /// Draft one retained CRYPTO datagram for a due probe round.
+    ///
+    /// Provide the current loss and PTO inputs for all live spaces on this
+    /// route. This batch's send anchor is refreshed from its journal.
+    /// A due loss event or a probe in another space is handled by the driver.
+    /// This path supports one datagram per round with the original retained
+    /// bytes; it does not manufacture a PING when no such bytes are outstanding.
+    pub fn seal_due_probe<'packet, 'state, P: LongPacketSealing>(
+        &self,
+        prefix: (&V1LongPrefix<'_>, PacketNumberWidth),
+        (flight, numbers, path): (
+            &'state mut CryptoSendFlight,
+            &mut PacketNumbers,
+            &'state mut PathAmplification,
+        ),
+        (recovery, mut timers, phase, now): (
+            &'state mut PathRecovery,
+            RecoveryTimers,
+            ProbePhase,
+            Duration,
+        ),
+        output: (&'packet mut [u8], &P),
+    ) -> Result<Option<PendingLongTlsProbe<'packet, 'state>>, TrackedCryptoLongError<P::Error>>
+    {
+        let own_timers = match self.space {
+            PacketNumberSpace::Initial => &mut timers.initial,
+            PacketNumberSpace::Handshake => &mut timers.handshake,
+            PacketNumberSpace::ApplicationData => return Ok(None),
+        };
+        *own_timers = flight.space_timers(own_timers.loss_at);
+        let Some(deadline) = recovery.next_deadline(timers, now, phase) else {
+            return Ok(None);
+        };
+        if deadline.space != self.space || self.acked == self.bytes.len() {
+            return Ok(None);
+        }
+        let submitted = self.submitted();
+        let Some(range) = flight.due_probe_range(deadline, now, |range| {
+            submitted.range(range.offset, range.len).is_some()
+        }) else {
+            return Ok(None);
+        };
+        let packet = self.seal_retry(prefix, range, (flight, numbers, path), now, output)?;
+        Ok(Some(PendingLongTlsProbe { packet, recovery }))
+    }
+
     fn submitted(&self) -> RetainedCrypto<'_> {
         RetainedCrypto::new(self.space, self.offset, &self.bytes[..self.sent])
             .expect("checked while draining TLS output")
@@ -297,6 +344,27 @@ impl PendingLongTlsSend<'_, '_> {
     pub fn commit(self) -> SentCryptoLong {
         let receipt = self.packet.commit();
         *self.sent += receipt.len;
+        receipt
+    }
+}
+
+/// A probe whose packet, path allowance and backoff commit together.
+#[must_use = "commit only after UDP accepts the whole probe datagram"]
+pub struct PendingLongTlsProbe<'packet, 'state> {
+    packet: RecoverableCryptoLong<'packet, 'state>,
+    recovery: &'state mut PathRecovery,
+}
+
+impl PendingLongTlsProbe<'_, '_> {
+    /// Bytes to submit as one atomic UDP send.
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.packet.as_bytes()
+    }
+
+    /// The socket accepted this one-datagram round. Commit send and backoff.
+    pub fn commit(self) -> SentCryptoLong {
+        let receipt = self.packet.commit();
+        self.recovery.probe_sent();
         receipt
     }
 }

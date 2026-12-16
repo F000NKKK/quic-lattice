@@ -225,8 +225,8 @@ mod socket_receive;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use session::{
     BufferedPendingInitialTls, LongTlsQueueProgress, PendingInitialTls, PendingInitialTlsError,
-    PendingLongTlsOutput, PendingLongTlsOutputError, PendingLongTlsQueue, PendingLongTlsSend,
-    StartInitialTlsError, StartedBufferedPendingInitialTls, StartedInitialTls,
+    PendingLongTlsOutput, PendingLongTlsOutputError, PendingLongTlsProbe, PendingLongTlsQueue,
+    PendingLongTlsSend, StartInitialTlsError, StartedBufferedPendingInitialTls, StartedInitialTls,
     StartedPendingInitialTls,
 };
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]

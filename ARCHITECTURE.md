@@ -80,7 +80,10 @@ slot only after the driver has taken the key transition. A queue does not
 choose retransmission deadlines or send datagrams.
 For a due probe timeout, the long-packet flight can select a still-retained
 CRYPTO range without first declaring the original packet lost. The probe
-uses a new packet number and needs a free journal slot and path allowance.
+uses a new packet number and needs a free journal slot and path allowance. A
+one-datagram TLS probe draft commits its send record and advances shared
+backoff together only after UDP acceptance. Dropping an unsent draft leaves
+the timer, journal and allowance untouched; a protected number is not reused.
 
 The route feeds authenticated ACK callbacks into its batch. Only distinct
 submitted bytes count toward release, including out-of-order ACKs and

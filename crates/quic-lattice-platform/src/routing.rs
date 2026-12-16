@@ -14,9 +14,9 @@ pub use initial::{
     BufferedPendingInitialTls, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
     LongTlsQueueProgress, OpenClientInitialError, OpenedClientInitial, PendingInitial,
     PendingInitialTls, PendingInitialTlsError, PendingLongTlsOutput, PendingLongTlsOutputError,
-    PendingLongTlsQueue, PendingLongTlsSend, RoutedInitial, RoutedInitialMut, StartInitialTlsError,
-    StartedBufferedPendingInitialTls, StartedInitialTls, StartedPendingInitialTls,
-    open_first_client_initial,
+    PendingLongTlsProbe, PendingLongTlsQueue, PendingLongTlsSend, RoutedInitial, RoutedInitialMut,
+    StartInitialTlsError, StartedBufferedPendingInitialTls, StartedInitialTls,
+    StartedPendingInitialTls, open_first_client_initial,
 };
 pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
