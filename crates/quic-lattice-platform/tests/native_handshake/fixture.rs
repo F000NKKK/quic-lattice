@@ -441,10 +441,9 @@ type IssuedAckRoute<'a> = dyn FnMut(
 async fn receive_server_flight(
     from: &impl UdpSocket,
     to: &impl UdpSocket,
-    kind: V1PacketKind,
     send: &Keys,
     receive: &Keys,
-    crypto: &[u8],
+    flight_bytes: &quic_lattice_platform::routing::PendingLongTlsOutput,
     (tls, budget, reply, route_ack): (
         &mut Connection,
         &mut quic_lattice_model::PathAmplification,
@@ -452,10 +451,17 @@ async fn receive_server_flight(
         &mut IssuedAckRoute<'_>,
     ),
 ) {
-    use quic_lattice_model::{PacketNumberSpace, PacketNumbers, RetainedCrypto};
+    use quic_lattice_model::{PacketNumberSpace, PacketNumbers};
     use quic_lattice_platform::packet::{CryptoSendFlight, InitialAckSender, V1LongPacketMut};
     use quic_lattice_wire::AckFrameEncoder;
 
+    let kind = match flight_bytes.space() {
+        PacketNumberSpace::Initial => V1PacketKind::Initial,
+        PacketNumberSpace::Handshake => V1PacketKind::Handshake,
+        PacketNumberSpace::ApplicationData => unreachable!(),
+    };
+    let crypto = flight_bytes.as_bytes();
+    let retained = flight_bytes.retained();
     let peer = to.local_addr().unwrap();
     let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
     let mut ack = AckHistory::<8>::new();
@@ -477,15 +483,9 @@ async fn receive_server_flight(
         V1PacketKind::Handshake => CryptoSendFlight::handshake(packets, 0),
         V1PacketKind::ZeroRtt => unreachable!(),
     };
-    let space = match kind {
-        V1PacketKind::Initial => PacketNumberSpace::Initial,
-        V1PacketKind::Handshake => PacketNumberSpace::Handshake,
-        V1PacketKind::ZeroRtt => unreachable!(),
-    };
-    let retained = RetainedCrypto::new(space, VarInt::ZERO, crypto).unwrap();
     let initial_credit = budget.remaining().unwrap();
     for (index, chunk) in crypto.chunks(block).enumerate().rev() {
-        let offset = VarInt::new((index * block) as u64).unwrap();
+        let offset = VarInt::new(flight_bytes.offset().get() + (index * block) as u64).unwrap();
         let mut bytes = [0x5a; 1200];
         let packet = flight
             .seal_retained(
@@ -588,12 +588,19 @@ async fn receive_server_flight(
     assert_eq!(flight.last_ack_eliciting_send(), None);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingRouteCase {
+    Complete,
+    FrameRefusal,
+    OutputBudget,
+}
+
 pub(super) async fn pending_initial_roundtrip(
     tx: &impl UdpSocket,
     rx: &impl UdpSocket,
     client_params: &[u8],
     server_params: &[u8],
-    complete: bool,
+    case: PendingRouteCase,
 ) {
     use quic_lattice_model::ContiguousReceiveStorage;
     use quic_lattice_platform::packet::BufferedRustlsCryptoReceive;
@@ -873,25 +880,31 @@ pub(super) async fn pending_initial_roundtrip(
         storage_pool.try_acquire(),
         Err(PoolError::Exhausted)
     ));
-    if complete {
-        let mut initial_flight = Vec::new();
-        let mut handshake_flight = Vec::new();
-        let server_handshake = {
+    if case == PendingRouteCase::Complete {
+        let (initial_flight, handshake_flight, server_handshake) = {
+            use quic_lattice_model::PacketNumberSpace;
             let OriginalInitialRoute::Pending(pending) =
                 routes.lookup_mut(path, ORIGINAL_DCID, now)
             else {
                 panic!("one caller-owned session");
             };
-            let tls = pending.context_mut().tls_mut().unwrap();
-            let Some(KeyChange::Handshake { keys }) = tls.write_hs(&mut initial_flight) else {
+            let state = pending.context_mut();
+            let mut initial = state.drain_long_tls_output(4096).unwrap().unwrap();
+            assert_eq!(initial.space(), PacketNumberSpace::Initial);
+            assert_eq!(initial.offset(), VarInt::ZERO);
+            let Some(KeyChange::Handshake { keys }) = initial.take_key_change() else {
                 panic!("server Initial flight provides Handshake keys");
             };
+            let mut handshake = state.drain_long_tls_output(4096).unwrap().unwrap();
+            assert_eq!(handshake.space(), PacketNumberSpace::Handshake);
+            assert_eq!(handshake.offset(), VarInt::ZERO);
             assert!(matches!(
-                tls.write_hs(&mut handshake_flight),
+                handshake.take_key_change(),
                 Some(KeyChange::OneRtt { .. })
             ));
-            assert!(tls.is_handshaking());
-            keys
+            assert!(state.drain_long_tls_output(0).unwrap().is_none());
+            assert!(state.tls().unwrap().is_handshaking());
+            (initial, handshake, keys)
         };
         let tls = client.tls.as_mut().unwrap();
         let server_initial = v1_initial_keys(provider, ORIGINAL_DCID, Side::Server).unwrap();
@@ -999,7 +1012,6 @@ pub(super) async fn pending_initial_roundtrip(
             receive_server_flight(
                 rx,
                 tx,
-                V1PacketKind::Initial,
                 &server_initial,
                 client.initial.keys.as_ref().unwrap(),
                 &initial_flight,
@@ -1133,7 +1145,6 @@ pub(super) async fn pending_initial_roundtrip(
         receive_server_flight(
             rx,
             tx,
-            V1PacketKind::Handshake,
             &server_handshake,
             &client_handshake,
             &handshake_flight,
@@ -1364,6 +1375,39 @@ pub(super) async fn pending_initial_roundtrip(
         assert_eq!(owner, FIXTURE_GENERATION);
         assert!(!tls.is_handshaking());
         assert_eq!(tls.alpn_protocol(), Some(b"h3".as_slice()));
+        assert_eq!(
+            storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+            storage_address
+        );
+        return;
+    }
+    if case == PendingRouteCase::OutputBudget {
+        use quic_lattice_platform::routing::PendingLongTlsOutputError;
+        let OriginalInitialRoute::Pending(pending) = routes.lookup_mut(path, ORIGINAL_DCID, now)
+        else {
+            panic!("registered route after the verified ClientHello");
+        };
+        let session = pending.context_mut();
+        let original_history = session.history().ranges().to_vec();
+        assert!(matches!(
+            session.drain_long_tls_output(1),
+            Err(PendingLongTlsOutputError::RetentionBudget)
+        ));
+        assert!(session.tls().is_none());
+        assert_eq!(session.history().ranges(), original_history);
+        assert!(matches!(
+            session.drain_long_tls_output(4096),
+            Err(PendingLongTlsOutputError::Failed)
+        ));
+        assert!(matches!(
+            storage_pool.try_acquire(),
+            Err(PoolError::Exhausted)
+        ));
+        assert_eq!(
+            routes.evict_expired_issued(expires, &mut issued, same_generation),
+            (1, 1)
+        );
+        assert!(issued.lookup(&issued_id).is_none());
         assert_eq!(
             storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
             storage_address

@@ -60,6 +60,11 @@ and seal it again under a fresh number. Missing bytes or a different space
 are refused before send admission. The driver still owns the TLS storage,
 loss policy and scheduling.
 
+A pending route can drain a single TLS batch at its current encryption level
+and CRYPTO offset. Rustls key changes apply to future bytes, not the batch
+returned alongside the keys. A batch that exceeds the retained byte budget
+fails the route; promoting a session still requires peer authentication.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and

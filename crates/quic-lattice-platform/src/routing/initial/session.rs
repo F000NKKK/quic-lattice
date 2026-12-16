@@ -13,6 +13,10 @@ use crate::packet::{
 
 use super::{OpenedClientInitial, PendingInitial};
 
+mod tls_output;
+use tls_output::LongTlsDrain;
+pub use tls_output::{PendingLongTlsOutput, PendingLongTlsOutputError};
+
 /// Failure starting server TLS after Initial tag verification.
 #[derive(Debug)]
 pub enum StartInitialTlsError {
@@ -105,6 +109,7 @@ pub struct BufferedPendingInitialTls<S, T> {
     receive: BufferedRustlsCryptoReceive<S>,
     history: AckHistory,
     context: T,
+    drain: LongTlsDrain,
     failed: bool,
 }
 
@@ -179,6 +184,7 @@ impl<'packet, T> OpenedClientInitial<'packet, PendingInitial<T>> {
             receive,
             history,
             context,
+            drain: LongTlsDrain::new(),
             failed: false,
         });
         Ok(StartedBufferedPendingInitialTls {
@@ -215,6 +221,30 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
     /// The Initial CRYPTO window and packet history remain in this route.
     pub fn tls_mut(&mut self) -> Option<&mut Connection> {
         (!self.failed).then_some(&mut self.tls)
+    }
+
+    /// Drain one Initial or Handshake output batch from this route's TLS
+    /// session. The caller budgets each retained batch and manages sending,
+    /// loss recovery, and promotion. Rustls can allocate temporary output
+    /// before this limit is checked. An oversized batch aborts this route
+    /// rather than dropping TLS bytes and continuing with divergent offsets.
+    ///
+    /// Do not also call `write_hs` through [Self::tls_mut] while this drain is
+    /// in use. Application-level TLS output is left for the promoted session.
+    pub fn drain_long_tls_output(
+        &mut self,
+        retained_bytes: usize,
+    ) -> Result<Option<PendingLongTlsOutput>, PendingLongTlsOutputError> {
+        if self.failed {
+            return Err(PendingLongTlsOutputError::Failed);
+        }
+        let result = self
+            .drain
+            .take(retained_bytes, |out| self.tls.write_hs(out));
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 
     /// Verifies and feeds one already-routed Initial in the original UDP
