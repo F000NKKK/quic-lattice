@@ -257,3 +257,10 @@ index owns the aliases, tracks absolute handshake deadlines and rejects
 duplicate/expired registrations without disturbing existing routes. The
 first packet's framing and existing lookup borrow receive bytes. The socket
 driver schedules eviction, selects session keys and authenticates packets.
+
+The owner reads the earliest pending expiry from `OriginalInitialRoutes::next_deadline`
+and can use it alongside its receive wait. Refresh that deadline after an
+admission, promotion or retirement. A timer wake calls `evict_expired`,
+which drops due handshake permits even when the UDP socket is idle and
+leaves later handshakes alone. No timer or background task is created by
+the index.

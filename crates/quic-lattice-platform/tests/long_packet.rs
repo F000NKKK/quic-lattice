@@ -655,3 +655,76 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
     ));
     assert_eq!(next, original);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn idle_initial_timer_returns_the_only_admission_slot_without_another_packet() {
+    use async_lattice::{native::Runtime, runtime::semaphore::TryAcquireError};
+    use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
+    use quic_lattice_platform::{
+        packet::{RustlsPacketSealer, seal_v1_long},
+        routing::{
+            InitialAdmissionError, InitialHandshakeSlots, InitialPath, OriginalInitialRoutes,
+        },
+    };
+    use quic_lattice_wire::V1LongPrefix;
+    use std::time::{Duration, Instant};
+
+    #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
+    let provider = crypto::ring::default_provider();
+    #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+    let provider = crypto::aws_lc_rs::default_provider();
+
+    let mut runtime = Runtime::new().unwrap();
+    let reactor = runtime.handle().reactor().clone();
+    let slots = InitialHandshakeSlots::new(1);
+    let id = b"original";
+    let header = V1LongPrefix::new(V1PacketKind::Initial, id, b"client00", &[]).unwrap();
+    let keys = v1_initial_keys(&provider, id, Side::Client).unwrap();
+    let mut original = [0; V1_MIN_DATAGRAM_BYTES];
+    seal_v1_long(
+        &header,
+        PacketNumber::new(0).unwrap(),
+        PacketNumberWidth::Two,
+        &[0; 32],
+        &mut original,
+        &RustlsPacketSealer(&keys.local),
+    )
+    .unwrap();
+    let mut first = original;
+    let pending = slots
+        .try_open(&mut first, false, &provider, |_| Some(1))
+        .unwrap()
+        .unwrap()
+        .into_parts()
+        .3;
+    let path = InitialPath {
+        local: "[::1]:853".parse().unwrap(),
+        peer: "[::1]:12345".parse().unwrap(),
+    };
+    let now = Instant::now();
+    let due = now + Duration::from_millis(20);
+    let mut routes = OriginalInitialRoutes::new(1, 1);
+    routes.register(path, id, now, due, pending).unwrap();
+    let mut next = original;
+    assert!(matches!(
+        slots.try_open(&mut next, false, &provider, |_| Some(2)),
+        Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
+    ));
+    assert_eq!(next, original);
+    runtime
+        .block_on_until(now + Duration::from_secs(5), async {
+            let armed = routes.next_deadline().unwrap();
+            assert_eq!(armed, due);
+            reactor.sleep_until(armed).await;
+            assert_eq!(routes.evict_expired(Instant::now()), 1);
+            assert_eq!(routes.next_deadline(), None);
+        })
+        .unwrap();
+    let reopened = slots
+        .try_open(&mut next, false, &provider, |_| Some(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.into_parts().3.into_context(), 2);
+}

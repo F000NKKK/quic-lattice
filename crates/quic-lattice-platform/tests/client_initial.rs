@@ -217,3 +217,54 @@ fn original_route_errors_and_generation_safe_expiration_are_distinct() {
     assert_eq!(routes.evict_expired(second), 1);
     assert_eq!(routes.evict_expired(second), 0);
 }
+
+#[test]
+fn earliest_initial_deadline_follows_only_current_pending_routes() {
+    use quic_lattice_platform::routing::{
+        InitialPath, OriginalInitialRoutes, RegisterInitialRouteError, TakeInitialRouteError,
+    };
+    use std::time::{Duration, Instant};
+
+    let a = InitialPath {
+        local: "[::1]:853".parse().unwrap(),
+        peer: "[::1]:10000".parse().unwrap(),
+    };
+    let b = InitialPath {
+        peer: "[::1]:10001".parse().unwrap(),
+        ..a
+    };
+    let now = Instant::now();
+    let first = now + Duration::from_secs(1);
+    let second = now + Duration::from_secs(2);
+    let last = now + Duration::from_secs(3);
+    let id = b"original";
+    let mut routes = OriginalInitialRoutes::new(4, 2);
+
+    assert_eq!(routes.next_deadline(), None);
+    routes.register(a, id, now, last, 1).unwrap();
+    routes.register(b, id, now, second, 2).unwrap();
+    routes.register(b, b"example0", now, second, 3).unwrap();
+    assert_eq!(routes.next_deadline(), Some(second));
+    assert!(matches!(
+        routes.register(a, id, now, first, 9),
+        Err(RegisterInitialRouteError::Duplicate)
+    ));
+    assert_eq!(routes.next_deadline(), Some(second));
+    routes.register(a, b"earliest", now, first, 4).unwrap();
+    assert_eq!(routes.next_deadline(), Some(first));
+    assert_eq!(routes.evict_expired(now), 0);
+    assert_eq!(
+        routes.take_pending(a, b"earliest", now, |owner| *owner == 9),
+        Err(TakeInitialRouteError::StaleOwner)
+    );
+    assert_eq!(routes.next_deadline(), Some(first));
+    assert_eq!(routes.take_pending(a, b"earliest", now, |_| true), Ok(4));
+    assert_eq!(routes.next_deadline(), Some(second));
+    assert!(routes.retire(b, id, &2));
+    assert_eq!(routes.next_deadline(), Some(second));
+    assert_eq!(routes.evict_expired(first), 0);
+    assert_eq!(routes.evict_expired(second), 1);
+    assert_eq!(routes.next_deadline(), Some(last));
+    assert_eq!(routes.evict_expired(last), 1);
+    assert_eq!(routes.next_deadline(), None);
+}

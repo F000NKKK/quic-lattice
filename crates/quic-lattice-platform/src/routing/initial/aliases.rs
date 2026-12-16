@@ -116,6 +116,7 @@ pub struct OriginalInitialRoutes<T> {
     count: usize,
     limit: usize,
     path_limit: usize,
+    earliest: Option<Instant>,
 }
 
 impl<T> OriginalInitialRoutes<T> {
@@ -126,7 +127,18 @@ impl<T> OriginalInitialRoutes<T> {
             count: 0,
             limit,
             path_limit,
+            earliest: None,
         }
+    }
+
+    /// Earliest pending handshake deadline, even when it is already due.
+    ///
+    /// The listener can arm its own timer from this value and use
+    /// [Self::evict_expired] when it wakes, without waiting for another datagram.
+    /// Re-read it after a successful registration, promotion or retirement.
+    /// This lookup neither scans the index nor starts a task.
+    pub const fn next_deadline(&self) -> Option<Instant> {
+        self.earliest
     }
 
     /// Publishes an alias after the first packet is verified and TLS startup
@@ -182,6 +194,10 @@ impl<T> OriginalInitialRoutes<T> {
             self.paths.insert(path, aliases);
         }
         self.count += 1;
+        self.earliest = Some(
+            self.earliest
+                .map_or(deadline, |earliest| earliest.min(deadline)),
+        );
         Ok(())
     }
 
@@ -269,19 +285,39 @@ impl<T> OriginalInitialRoutes<T> {
             self.paths.remove(&path);
         }
         self.count -= 1;
+        if self.earliest == Some(removed.deadline) {
+            self.earliest = self
+                .paths
+                .values()
+                .flatten()
+                .map(|entry| entry.deadline)
+                .min();
+        }
         Ok(removed.route)
     }
 
     /// Drops expired aliases and returns the number removed, up to the
     /// configured listener limit. This does not schedule an expiry wake.
     pub fn evict_expired(&mut self, now: Instant) -> usize {
+        if self.earliest.is_none_or(|deadline| now < deadline) {
+            return 0;
+        }
         let before = self.count;
+        let mut earliest: Option<Instant> = None;
         self.paths.retain(|_, aliases| {
-            let previous = aliases.len();
-            aliases.retain(|entry| now < entry.deadline);
-            self.count -= previous - aliases.len();
+            aliases.retain(|entry| {
+                if now >= entry.deadline {
+                    self.count -= 1;
+                    false
+                } else {
+                    earliest =
+                        Some(earliest.map_or(entry.deadline, |time| time.min(entry.deadline)));
+                    true
+                }
+            });
             !aliases.is_empty()
         });
+        self.earliest = earliest;
         before - self.count
     }
 }
