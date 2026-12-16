@@ -9,14 +9,15 @@ use crate::packet::{
 };
 
 mod initial;
-pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use initial::{
-    InitialAdmissionError, InitialDatagram, InitialHandshakeSlots, OpenClientInitialError,
-    OpenedClientInitial, PendingInitial, PendingInitialTls, PendingInitialTlsError, RoutedInitial,
-    RoutedInitialMut, StartInitialTlsError, StartedInitialTls, StartedPendingInitialTls,
+    BufferedPendingInitialTls, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
+    OpenClientInitialError, OpenedClientInitial, PendingInitial, PendingInitialTls,
+    PendingInitialTlsError, RoutedInitial, RoutedInitialMut, StartInitialTlsError,
+    StartedBufferedPendingInitialTls, StartedInitialTls, StartedPendingInitialTls,
     open_first_client_initial,
 };
+pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
 pub use initial::{
     InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,
     RegisterInitialRouteError, TakeInitialRouteError,

@@ -25,6 +25,57 @@ impl fmt::Display for ReceiveWindowError {
 
 impl std::error::Error for ReceiveWindowError {}
 
+/// Storage for a receive window. Both slices must have stable lengths and
+/// retain their contents for the lifetime of the storage value. The bitmap
+/// is independent of the byte data and may be cleared or modified by the window.
+pub trait ReceiveWindowStorage {
+    /// Data bytes followed by a bitmap of at least one bit per byte.
+    fn buffers(&self) -> (&[u8], &[u8]);
+    /// Exclusive access to the same data and bitmap.
+    fn buffers_mut(&mut self) -> (&mut [u8], &mut [u8]);
+}
+
+impl ReceiveWindowStorage for (&mut [u8], &mut [u8]) {
+    fn buffers(&self) -> (&[u8], &[u8]) {
+        (self.0, self.1)
+    }
+
+    fn buffers_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        (self.0, self.1)
+    }
+}
+
+/// Splits one caller-owned block into byte data and its presence bitmap.
+/// The block can be an exclusive pool lease; no part borrows the owner itself.
+pub struct ContiguousReceiveStorage<B> {
+    block: B,
+    data_len: usize,
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> ContiguousReceiveStorage<B> {
+    /// Reserves exactly `data_len` bytes and the necessary bitmap in the block.
+    /// No bytes are modified; a too-small block remains unmodified on drop.
+    pub fn new(block: B, data_len: usize) -> Option<Self> {
+        let needed = data_len.checked_add(data_len.div_ceil(8))?;
+        (data_len > 0 && block.as_ref().len() >= needed).then_some(Self { block, data_len })
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> ReceiveWindowStorage for ContiguousReceiveStorage<B> {
+    fn buffers(&self) -> (&[u8], &[u8]) {
+        let (data, rest) = self.block.as_ref().split_at(self.data_len);
+        (data, &rest[..self.data_len.div_ceil(8)])
+    }
+
+    fn buffers_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        let (data, rest) = self.block.as_mut().split_at_mut(self.data_len);
+        (data, &mut rest[..self.data_len.div_ceil(8)])
+    }
+}
+
+/// Borrowed receive window for caller-supplied data and bitmap slices.
+pub type ReceiveWindow<'a> = BufferedReceiveWindow<(&'a mut [u8], &'a mut [u8])>;
+
 /// Bounded, allocation-free reassembly of one authenticated QUIC byte flow.
 ///
 /// For CRYPTO, give each encryption level its own instance, and reserve at
@@ -32,26 +83,30 @@ impl std::error::Error for ReceiveWindowError {}
 /// For an application stream, the caller separately enforces flow control
 /// and final size. Only verified packet payloads should reach this model.
 /// A fragment that extends past the window is rejected, even if it is sparse.
-pub struct ReceiveWindow<'a> {
-    bytes: &'a mut [u8],
-    occupied: &'a mut [u8],
+pub struct BufferedReceiveWindow<S> {
+    storage: S,
     next: u64,
     capacity: u64,
 }
 
 impl<'a> ReceiveWindow<'a> {
-    /// Starts at offset zero. Requires space for at least one data byte and
-    /// one presence bit per data byte; those presence bits are cleared here.
+    /// Starts at offset zero with a separate borrowed presence bitmap.
     pub fn new(bytes: &'a mut [u8], occupied: &'a mut [u8]) -> Option<Self> {
+        Self::with_storage((bytes, occupied))
+    }
+}
+
+impl<S: ReceiveWindowStorage> BufferedReceiveWindow<S> {
+    /// Starts at offset zero and clears only the required presence bits.
+    pub fn with_storage(mut storage: S) -> Option<Self> {
+        let (bytes, occupied) = storage.buffers_mut();
         let capacity = u64::try_from(bytes.len()).ok()?;
         if capacity == 0 || capacity > VarInt::MAX {
             return None;
         }
-        let occupied = occupied.get_mut(..bytes.len().div_ceil(8))?;
-        occupied.fill(0);
+        occupied.get_mut(..bytes.len().div_ceil(8))?.fill(0);
         Some(Self {
-            bytes,
-            occupied,
+            storage,
             next: 0,
             capacity,
         })
@@ -59,7 +114,7 @@ impl<'a> ReceiveWindow<'a> {
 
     /// Maximum distance in bytes from the next application read offset.
     pub const fn capacity(&self) -> usize {
-        self.bytes.len()
+        self.capacity as usize
     }
 
     /// Absolute offset of the next byte to deliver.
@@ -90,16 +145,17 @@ impl<'a> ReceiveWindow<'a> {
         let first = (kept_start % self.capacity) as usize;
         let capacity = self.capacity();
         let slots = || (first..capacity).chain(0..first).take(input.len());
+        let (bytes, occupied) = self.storage.buffers_mut();
         for (slot, &byte) in slots().zip(input) {
-            if self.contains(slot) && byte != self.bytes[slot] {
+            if Self::contains(occupied, slot) && byte != bytes[slot] {
                 return Err(ReceiveWindowError::ConflictingOverlap);
             }
         }
         let mut added = 0;
         for (slot, &byte) in slots().zip(input) {
-            if !self.contains(slot) {
-                self.bytes[slot] = byte;
-                self.occupied[slot / 8] |= Self::mask(slot);
+            if !Self::contains(occupied, slot) {
+                bytes[slot] = byte;
+                occupied[slot / 8] |= Self::mask(slot);
                 added += 1;
             }
         }
@@ -110,10 +166,11 @@ impl<'a> ReceiveWindow<'a> {
     /// boundary ends the borrow; consume bytes to advance the receive offset.
     pub fn front(&self) -> &[u8] {
         let first = (self.next % self.capacity) as usize;
+        let (bytes, occupied) = self.storage.buffers();
         let count = (first..self.capacity())
-            .take_while(|&slot| self.contains(slot))
+            .take_while(|&slot| Self::contains(occupied, slot))
             .count();
-        &self.bytes[first..first + count]
+        &bytes[first..first + count]
     }
 
     /// Advances through bytes at the front of the current contiguous region.
@@ -126,11 +183,12 @@ impl<'a> ReceiveWindow<'a> {
         else {
             return false;
         };
-        if !(first..end).all(|slot| self.contains(slot)) {
+        let (_, occupied) = self.storage.buffers_mut();
+        if !(first..end).all(|slot| Self::contains(occupied, slot)) {
             return false;
         }
         for slot in first..end {
-            self.occupied[slot / 8] &= !Self::mask(slot);
+            occupied[slot / 8] &= !Self::mask(slot);
         }
         self.next += amount as u64;
         true
@@ -141,21 +199,22 @@ impl<'a> ReceiveWindow<'a> {
     pub fn read(&mut self, output: &mut [u8]) -> usize {
         let capacity = self.capacity();
         let first = (self.next % self.capacity) as usize;
+        let (bytes, occupied) = self.storage.buffers_mut();
         let mut count = 0;
         for (slot, out) in (first..capacity).chain(0..first).zip(output) {
-            if !self.contains(slot) {
+            if !Self::contains(occupied, slot) {
                 break;
             }
-            *out = self.bytes[slot];
-            self.occupied[slot / 8] &= !Self::mask(slot);
+            *out = bytes[slot];
+            occupied[slot / 8] &= !Self::mask(slot);
             count += 1;
         }
         self.next += count as u64;
         count
     }
 
-    fn contains(&self, slot: usize) -> bool {
-        self.occupied[slot / 8] & Self::mask(slot) != 0
+    fn contains(occupied: &[u8], slot: usize) -> bool {
+        occupied[slot / 8] & Self::mask(slot) != 0
     }
 
     fn mask(slot: usize) -> u8 {
@@ -235,6 +294,33 @@ mod tests {
         assert_eq!(buffer.insert(at(0), b"abc"), Ok(3));
         assert_eq!(buffer.read(&mut out), 6);
         assert_eq!(&out[..6], b"abcdef");
+    }
+
+    #[test]
+    fn contiguous_owner_retains_ring_and_bounds_the_bitmap() {
+        let block = [0xff; 11];
+        assert!(ContiguousReceiveStorage::new([0; 8], 8).is_none());
+        assert!(ContiguousReceiveStorage::new([0; 1], usize::MAX).is_none());
+        let storage = ContiguousReceiveStorage::new(block, 8).unwrap();
+        let mut window = BufferedReceiveWindow::with_storage(storage).unwrap();
+        assert_eq!(window.capacity(), 8);
+        assert!(window.front().is_empty());
+        assert_eq!(
+            window.storage.block[9..],
+            [0xff, 0xff],
+            "only the bitmap is cleared"
+        );
+        assert_eq!(window.insert(at(4), b"efgh"), Ok(4));
+        assert_eq!(window.front(), b"");
+        assert_eq!(window.insert(at(0), b"abcdef"), Ok(4));
+        assert_eq!(window.front(), b"abcdefgh");
+        assert!(window.consume(5));
+        assert_eq!(window.insert(at(7), b"hijklm"), Ok(5));
+        let mut output = [0; 8];
+        assert_eq!(window.read(&mut output), 8);
+        assert_eq!(&output, b"fghijklm");
+        assert_eq!(window.next_offset(), at(13));
+        assert_eq!(window.storage.block[9..], [0xff, 0xff]);
     }
 
     #[test]

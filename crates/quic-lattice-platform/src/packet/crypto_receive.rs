@@ -1,5 +1,5 @@
 use core::fmt;
-use quic_lattice_model::{ReceiveWindow, ReceiveWindowError};
+use quic_lattice_model::{BufferedReceiveWindow, ReceiveWindowError, ReceiveWindowStorage};
 use quic_lattice_wire::{FrameError, FrameRef, V1PacketKind};
 use tls_lattice::rustls::quic::{Connection, Error, Space};
 
@@ -34,41 +34,52 @@ impl fmt::Display for CryptoReceiveError {
 
 impl std::error::Error for CryptoReceiveError {}
 
+/// CRYPTO receive window with borrowed data and presence slices.
+pub type RustlsCryptoReceive<'a> = BufferedRustlsCryptoReceive<(&'a mut [u8], &'a mut [u8])>;
+
 /// Reassembles independently verified long-packet CRYPTO data for one TLS space.
 ///
 /// This receive primitive is not a connection driver. The caller handles
 /// loss recovery, ACK scheduling, connection-close routing, and key lifetime.
-pub struct RustlsCryptoReceive<'a> {
+pub struct BufferedRustlsCryptoReceive<S> {
     kind: V1PacketKind,
     space: Space,
-    window: ReceiveWindow<'a>,
+    window: BufferedReceiveWindow<S>,
 }
 
 impl<'a> RustlsCryptoReceive<'a> {
-    pub(crate) const fn space(&self) -> Space {
-        self.space
-    }
     /// Binds caller-provided receive storage to Initial. At least 4096 data
     /// bytes are required, plus the associated presence bitmap (RFC 9000 §7.5).
     pub fn initial(bytes: &'a mut [u8], occupancy: &'a mut [u8]) -> Option<Self> {
-        Self::new(V1PacketKind::Initial, Space::Initial, bytes, occupancy)
+        Self::initial_in((bytes, occupancy))
     }
 
     /// Binds separate caller-provided receive storage to Handshake.
     pub fn handshake(bytes: &'a mut [u8], occupancy: &'a mut [u8]) -> Option<Self> {
-        Self::new(V1PacketKind::Handshake, Space::Handshake, bytes, occupancy)
+        Self::handshake_in((bytes, occupancy))
+    }
+}
+
+impl<S: ReceiveWindowStorage> BufferedRustlsCryptoReceive<S> {
+    pub(crate) const fn space(&self) -> Space {
+        self.space
     }
 
-    fn new(
-        kind: V1PacketKind,
-        space: Space,
-        bytes: &'a mut [u8],
-        occupancy: &'a mut [u8],
-    ) -> Option<Self> {
-        if bytes.len() < 4096 {
+    /// Binds Initial to stable storage, which may own a bounded pool lease.
+    pub fn initial_in(storage: S) -> Option<Self> {
+        Self::new(V1PacketKind::Initial, Space::Initial, storage)
+    }
+
+    /// Binds Handshake to a distinct caller-provided storage value.
+    pub fn handshake_in(storage: S) -> Option<Self> {
+        Self::new(V1PacketKind::Handshake, Space::Handshake, storage)
+    }
+
+    fn new(kind: V1PacketKind, space: Space, storage: S) -> Option<Self> {
+        if storage.buffers().0.len() < 4096 {
             return None;
         }
-        let window = ReceiveWindow::new(bytes, occupancy)?;
+        let window = BufferedReceiveWindow::with_storage(storage)?;
         Some(Self {
             kind,
             space,

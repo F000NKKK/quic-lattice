@@ -1,5 +1,5 @@
 use core::fmt;
-use quic_lattice_model::AckHistory;
+use quic_lattice_model::{AckHistory, ReceiveWindowStorage};
 use quic_lattice_wire::V1PacketKind;
 use tls_lattice::rustls::{
     RustlsServer,
@@ -7,8 +7,8 @@ use tls_lattice::rustls::{
 };
 
 use crate::packet::{
-    CryptoReceiveError, OpenLongPacketError, OpenedLongPacket, ReceivedLongPacket,
-    RustlsCryptoReceive, RustlsPacketOpener, V1LongPacketMut,
+    BufferedRustlsCryptoReceive, CryptoReceiveError, OpenLongPacketError, OpenedLongPacket,
+    ReceivedLongPacket, RustlsPacketOpener, V1LongPacketMut,
 };
 
 use super::{OpenedClientInitial, PendingInitial};
@@ -66,11 +66,11 @@ impl<'datagram, T> OpenedClientInitial<'datagram, T> {
     /// or reinitialize this window after failure: frame ingestion can have
     /// partially written it. On success, insert this packet number in the new
     /// connection's Initial history without feeding the packet again.
-    pub fn start_tls(
+    pub fn start_tls<S: ReceiveWindowStorage>(
         self,
         server: &RustlsServer,
         transport_parameters: Vec<u8>,
-        receive: &mut RustlsCryptoReceive<'_>,
+        receive: &mut BufferedRustlsCryptoReceive<S>,
     ) -> Result<StartedInitialTls<'datagram, T>, StartInitialTlsError> {
         if receive.space() != Space::Initial {
             return Err(StartInitialTlsError::WrongSpace);
@@ -89,25 +89,33 @@ impl<'datagram, T> OpenedClientInitial<'datagram, T> {
     }
 }
 
+/// Per-route server TLS with borrowed receive storage.
+pub type PendingInitialTls<'window, T> =
+    BufferedPendingInitialTls<(&'window mut [u8], &'window mut [u8]), T>;
+
+/// Started server TLS with borrowed receive storage.
+pub type StartedPendingInitialTls<'packet, 'window, T> =
+    StartedBufferedPendingInitialTls<'packet, (&'window mut [u8], &'window mut [u8]), T>;
+
 /// Per-route server TLS and Initial receive state. The surrounding
 /// [PendingInitial] retains admission capacity until the owner retires it.
-pub struct PendingInitialTls<'window, T> {
+pub struct BufferedPendingInitialTls<S, T> {
     tls: Connection,
     keys: Keys,
-    receive: RustlsCryptoReceive<'window>,
+    receive: BufferedRustlsCryptoReceive<S>,
     history: AckHistory,
     context: T,
     failed: bool,
 }
 
 /// The first verified Initial and the state to register for follow-up packets.
-pub struct StartedPendingInitialTls<'packet, 'window, T> {
+pub struct StartedBufferedPendingInitialTls<'packet, S, T> {
     /// The opened first packet, already recorded and delivered exactly once.
     pub packet: OpenedLongPacket<'packet>,
     /// Untouched coalesced bytes, remaining in the receive buffer.
     pub remaining: &'packet mut [u8],
     /// Pending connection holding the original handshake permit.
-    pub pending: PendingInitial<PendingInitialTls<'window, T>>,
+    pub pending: PendingInitial<BufferedPendingInitialTls<S, T>>,
     /// Number of contiguous bytes delivered to the same TLS instance.
     pub delivered: usize,
 }
@@ -153,17 +161,17 @@ impl<'packet, T> OpenedClientInitial<'packet, PendingInitial<T>> {
     ///
     /// The socket owner still registers the route, schedules ACKs and deadlines,
     /// and enforces address validation. This is only the Initial receive space.
-    pub fn start_pending_tls<'window>(
+    pub fn start_pending_tls<S: ReceiveWindowStorage>(
         self,
         server: &RustlsServer,
         transport_parameters: Vec<u8>,
-        mut receive: RustlsCryptoReceive<'window>,
-    ) -> Result<StartedPendingInitialTls<'packet, 'window, T>, StartInitialTlsError> {
+        mut receive: BufferedRustlsCryptoReceive<S>,
+    ) -> Result<StartedBufferedPendingInitialTls<'packet, S, T>, StartInitialTlsError> {
         let started = self.start_tls(server, transport_parameters, &mut receive)?;
         let (packet, remaining, keys, pending) = started.initial.into_parts();
         let mut history = AckHistory::new();
         history.record(packet.number());
-        let pending = pending.map_context(|context| PendingInitialTls {
+        let pending = pending.map_context(|context| BufferedPendingInitialTls {
             tls: started.tls,
             keys,
             receive,
@@ -171,7 +179,7 @@ impl<'packet, T> OpenedClientInitial<'packet, PendingInitial<T>> {
             context,
             failed: false,
         });
-        Ok(StartedPendingInitialTls {
+        Ok(StartedBufferedPendingInitialTls {
             packet,
             remaining,
             pending,
@@ -180,7 +188,7 @@ impl<'packet, T> OpenedClientInitial<'packet, PendingInitial<T>> {
     }
 }
 
-impl<T> PendingInitialTls<'_, T> {
+impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
     /// The context selected by the original admission policy.
     pub const fn context(&self) -> &T {
         &self.context
@@ -246,7 +254,7 @@ impl<T> PendingInitialTls<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{RustlsPacketSealer, seal_v1_long};
+    use crate::packet::{RustlsCryptoReceive, RustlsPacketSealer, seal_v1_long};
     use crate::routing::InitialHandshakeSlots;
     use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
     use quic_lattice_wire::{V1LongPrefix, V1PacketKind};

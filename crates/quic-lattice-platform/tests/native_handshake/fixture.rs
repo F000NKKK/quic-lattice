@@ -419,6 +419,8 @@ pub(super) async fn pending_initial_roundtrip(
     client_params: &[u8],
     server_params: &[u8],
 ) {
+    use quic_lattice_model::ContiguousReceiveStorage;
+    use quic_lattice_platform::packet::BufferedRustlsCryptoReceive;
     use quic_lattice_platform::routing::{
         OriginalInitialRoute, PendingInitialTlsError, RoutedInitialMut,
     };
@@ -436,8 +438,11 @@ pub(super) async fn pending_initial_roundtrip(
     let (tls_server, params) = server.pending_initial.take().unwrap();
     let provider = server.initial_crypto.as_deref().unwrap();
     let slots = server.initial_slots.as_ref().unwrap();
-    let mut window = Some(server.initial.receive);
     let mut params = Some(params);
+    let storage_pool = SlabPool::new(Layout::from_size_align(4096 + 512, 64).unwrap(), 1).unwrap();
+    let probe_lease = storage_pool.try_acquire().unwrap();
+    let storage_address = probe_lease.as_ref().as_ptr();
+    drop(probe_lease);
     let mut routes = OriginalInitialRoutes::new(1, 1);
     let path = InitialPath {
         local: rx.local_addr().unwrap(),
@@ -488,15 +493,21 @@ pub(super) async fn pending_initial_roundtrip(
                 },
                 provider,
                 |_| {
-                    assert!(window.is_some(), "continuations reuse full admission");
+                    assert!(params.is_some(), "continuations reuse full admission");
                     Some(FIXTURE_GENERATION)
                 },
             )
             .unwrap()
         {
             RoutedInitialMut::New(opened) => {
+                let mut lease = storage_pool.try_acquire().unwrap();
+                assert_eq!(lease.as_ref().as_ptr(), storage_address);
+                // Supply stale data irrespective of the pool's zeroing policy.
+                lease.as_mut().fill(0xff);
+                let storage = ContiguousReceiveStorage::new(lease, 4096).unwrap();
+                let receive = BufferedRustlsCryptoReceive::initial_in(storage).unwrap();
                 let started = opened
-                    .start_pending_tls(&tls_server, params.take().unwrap(), window.take().unwrap())
+                    .start_pending_tls(&tls_server, params.take().unwrap(), receive)
                     .unwrap();
                 assert_eq!(started.packet.header().as_ptr(), base);
                 assert!(started.remaining.is_empty());
@@ -584,5 +595,12 @@ pub(super) async fn pending_initial_roundtrip(
         }
         assert!(session.tls().is_none());
     }
+    assert!(matches!(
+        storage_pool.try_acquire(),
+        Err(PoolError::Exhausted)
+    ));
     assert_eq!(routes.evict_expired(expires), 1);
+    let recovered = storage_pool.try_acquire().unwrap();
+    assert_eq!(recovered.as_ref().as_ptr(), storage_address);
+    assert_eq!(recovered.as_ref()[4096..], [0; 512]);
 }

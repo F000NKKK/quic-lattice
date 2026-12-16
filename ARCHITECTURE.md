@@ -266,6 +266,13 @@ failure leaves the route healthy, whereas a verified CRYPTO/TLS error
 requires retiring the route. The owner performs route registration, packet
 transmission and handshake promotion.
 
+Use `ContiguousReceiveStorage` to move one exclusive buffer lease into
+`BufferedRustlsCryptoReceive`. The library splits data and presence bits
+without a self-reference, retains the lease during multi-datagram TLS
+reassembly, and returns it on route expiry or retirement. The older borrowed
+slices use the same receive-window state machine. A 4096-byte window needs
+512 more bytes for the bitmap; only the bitmap is reset on reuse.
+
 The owner reads the earliest pending expiry from `OriginalInitialRoutes::next_deadline`
 and can use it alongside its receive wait. Refresh that deadline after an
 admission, promotion or retirement. A timer wake calls `evict_expired`,

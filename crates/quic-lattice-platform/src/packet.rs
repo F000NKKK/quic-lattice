@@ -8,7 +8,7 @@ use quic_lattice_wire::{V1PacketError, V1PacketKind, V1PacketRef};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod crypto_receive;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
-pub use crypto_receive::{CryptoReceiveError, RustlsCryptoReceive};
+pub use crypto_receive::{BufferedRustlsCryptoReceive, CryptoReceiveError, RustlsCryptoReceive};
 
 pub(crate) mod short;
 pub use short::{

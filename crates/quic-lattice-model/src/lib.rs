@@ -21,7 +21,10 @@ pub use stream_opening::{StreamOpening, StreamOpeningError};
 mod stream_receive;
 pub use stream_receive::{StreamReceive, StreamReceiveError};
 mod receive_window;
-pub use receive_window::{ReceiveWindow, ReceiveWindowError};
+pub use receive_window::{
+    BufferedReceiveWindow, ContiguousReceiveStorage, ReceiveWindow, ReceiveWindowError,
+    ReceiveWindowStorage,
+};
 mod local_connection_ids;
 pub use local_connection_ids::{LocalConnectionIdError, LocalConnectionIds};
 mod peer_connection_ids;
