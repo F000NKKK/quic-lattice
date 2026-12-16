@@ -3,8 +3,9 @@ use quic_lattice_model::{StreamId, VarInt};
 
 use crate::connection_close::{APPLICATION_CLOSE, TRANSPORT_CLOSE};
 use crate::flow_credit::{MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS_BIDI, MAX_STREAMS_UNI};
+use crate::path_probe::{PATH_CHALLENGE, PATH_RESPONSE};
 use crate::stream_control::{RESET_STREAM, STOP_SENDING};
-use crate::{AckFrameRef, ConnectionCloseRef, FlowCredit, StreamControl};
+use crate::{AckFrameRef, ConnectionCloseRef, FlowCredit, PathProbe, StreamControl};
 
 pub(crate) const STREAM_FRAME_BASE: u8 = 0x08;
 pub(crate) const STREAM_FRAME_FIN: u8 = 0x01;
@@ -50,6 +51,8 @@ pub enum FrameRef<'a> {
     Credit(FlowCredit),
     /// Connection-wide close, with reason bytes borrowed from the packet.
     ConnectionClose(ConnectionCloseRef<'a>),
+    /// A borrowed reachability challenge or its response.
+    PathProbe(PathProbe<'a>),
     /// The server's handshake confirmation marker.
     HandshakeDone,
 }
@@ -85,6 +88,10 @@ impl<'a> FrameRef<'a> {
             MAX_DATA | MAX_STREAM_DATA | MAX_STREAMS_BIDI | MAX_STREAMS_UNI => {
                 let (credit, tail) = FlowCredit::decode(kind.get(), rest)?;
                 (Self::Credit(credit), tail)
+            }
+            kind @ (PATH_CHALLENGE | PATH_RESPONSE) => {
+                let (probe, tail) = PathProbe::decode(kind, rest)?;
+                (Self::PathProbe(probe), tail)
             }
             kind @ (TRANSPORT_CLOSE | APPLICATION_CLOSE) => {
                 let (close, tail) = ConnectionCloseRef::decode(kind, rest)?;

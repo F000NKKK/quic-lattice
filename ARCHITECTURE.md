@@ -23,6 +23,13 @@ abandoning an unsent reservation does not spend the allowance. The caller
 owns routing, length/attribution, validation, and congestion control. A fresh
 unvalidated address pair never inherits the previous path's allowance.
 
+The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
+from the received packet and write directly to the outgoing packet buffer.
+The driver must supply unpredictable challenges, select the outgoing path and
+padding, and match responses to the original challenge; a decoded frame does
+not certify a path. See [RFC 9000 §8.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2).
+
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

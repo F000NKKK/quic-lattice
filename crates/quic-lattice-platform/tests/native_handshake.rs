@@ -25,6 +25,8 @@ mod acks;
 use acks::acknowledge_short;
 #[path = "native_handshake/idle.rs"]
 mod idle;
+#[path = "native_handshake/path.rs"]
+mod path;
 #[path = "native_handshake/probe.rs"]
 mod probe;
 #[path = "native_handshake/replay.rs"]
@@ -251,12 +253,18 @@ fn refreshed_idle_deadline_discards_later_authenticated_stream_over_native_udp()
     native_handshake(Scenario::Idle);
 }
 
+#[test]
+fn echoes_a_padded_path_challenge_in_authenticated_udp_storage() {
+    native_handshake(Scenario::Path);
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     Recovery,
     Replay,
     StreamPacket,
     Idle,
+    Path,
 }
 
 fn native_handshake(scenario: Scenario) {
@@ -314,6 +322,10 @@ fn native_handshake(scenario: Scenario) {
                             &server_socket,
                         )
                         .await;
+                        break;
+                    }
+                    if matches!(scenario, Scenario::Path) {
+                        path::exchange(&client, &server, &client_socket, &server_socket).await;
                         break;
                     }
                     let client_credit =
