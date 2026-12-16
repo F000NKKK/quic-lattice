@@ -148,6 +148,10 @@ mod rustls {
     }
 
     impl<'a, T> OpenedClientInitial<'a, T> {
+        pub(super) const fn context(&self) -> &T {
+            &self.context
+        }
+
         /// Returns the verified packet, original suffix, server-local keys
         /// (both directions) and policy context for a caller-owned driver.
         pub fn into_parts(self) -> (OpenedLongPacket<'a>, &'a mut [u8], Keys, T) {
@@ -208,9 +212,16 @@ pub use rustls::{OpenClientInitialError, OpenedClientInitial, open_first_client_
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod session;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+mod socket_receive;
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use session::{
     BufferedPendingInitialTls, PendingInitialTls, PendingInitialTlsError, StartInitialTlsError,
     StartedBufferedPendingInitialTls, StartedInitialTls, StartedPendingInitialTls,
+};
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+pub use socket_receive::{
+    InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
+    ReceivedInitialTls,
 };
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod admission;

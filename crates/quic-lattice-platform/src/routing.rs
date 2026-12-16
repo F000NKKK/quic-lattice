@@ -22,6 +22,11 @@ pub use initial::{
     InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,
     RegisterInitialRouteError, TakeInitialRouteError,
 };
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+pub use initial::{
+    InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
+    ReceivedInitialTls,
+};
 
 pub use crate::packet::short::{
     RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,

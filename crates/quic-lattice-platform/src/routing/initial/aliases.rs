@@ -278,7 +278,10 @@ impl<T> OriginalInitialRoutes<T> {
         })
     }
 
-    pub(super) fn lookup_mut(
+    /// Finds the current pending session for the exact local address, peer
+    /// address, and original ID. The caller must pass the current time;
+    /// borrowing the session does not release its permit or extend its deadline.
+    pub fn lookup_mut(
         &mut self,
         path: InitialPath,
         id: &[u8],

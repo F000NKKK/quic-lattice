@@ -273,6 +273,13 @@ reassembly, and returns it on route expiry or retirement. The older borrowed
 slices use the same receive-window state machine. A 4096-byte window needs
 512 more bytes for the bitmap; only the bitmap is reset on reuse.
 
+`receive_initial_tls` is the synchronous socket-owner receive step for
+pre-Retry Initials. On a miss it applies policy, opens the packet, then
+provisions TLS and storage; only successful startup registers the exact
+original ID. On a live alias it uses the held session without either
+callback. The owner still supplies the UDP socket, drives TLS output,
+and separately promotes the route to a locally issued CID.
+
 The owner reads the earliest pending expiry from `OriginalInitialRoutes::next_deadline`
 and can use it alongside its receive wait. Refresh that deadline after an
 admission, promotion or retirement. A timer wake calls `evict_expired`,

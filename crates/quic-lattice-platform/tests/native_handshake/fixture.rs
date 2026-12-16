@@ -422,7 +422,8 @@ pub(super) async fn pending_initial_roundtrip(
     use quic_lattice_model::ContiguousReceiveStorage;
     use quic_lattice_platform::packet::BufferedRustlsCryptoReceive;
     use quic_lattice_platform::routing::{
-        OriginalInitialRoute, PendingInitialTlsError, RoutedInitialMut,
+        InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, OriginalInitialRoute,
+        PendingInitialTlsError,
     };
 
     let mut scratch = Scratch::new();
@@ -451,6 +452,7 @@ pub(super) async fn pending_initial_roundtrip(
     let now = Instant::now();
     let expires = now + Duration::from_secs(3);
     let mut delivered_total = 0;
+    let mut admissions = 0;
     for (number, damage) in [(0, false), (0, false), (1, true)]
         .into_iter()
         .chain((1..count).map(|id| (id, false)))
@@ -481,78 +483,129 @@ pub(super) async fn pending_initial_roundtrip(
         let meta = rx.recv_from(&mut received).await.unwrap();
         assert_eq!(meta.peer, path.peer);
         let base = received.as_ptr();
-
-        match slots
-            .try_route_or_open_mut(
+        if admissions == 0 {
+            let metadata = InitialDatagram {
+                path,
+                now,
+                truncated: meta.truncated,
+            };
+            let mut damaged = received;
+            damaged[meta.len - 1] ^= 1;
+            let bad = slots.receive_initial_tls(
                 &mut routes,
-                &mut received[..meta.len],
-                InitialDatagram {
-                    path,
-                    now,
-                    truncated: meta.truncated,
-                },
+                &mut damaged[..meta.len],
+                metadata,
                 provider,
-                |_| {
-                    assert!(params.is_some(), "continuations reuse full admission");
-                    Some(FIXTURE_GENERATION)
-                },
-            )
-            .unwrap()
-        {
-            RoutedInitialMut::New(opened) => {
+                |_| Some(FIXTURE_GENERATION),
+                |_| panic!("do not provision storage after failed protection"),
+            );
+            assert!(matches!(bad, Err(InitialTlsDispatchError::Admission(_))));
+            let mut refused = received;
+            assert!(matches!(
+                slots.receive_initial_tls(
+                    &mut routes,
+                    &mut refused[..meta.len],
+                    metadata,
+                    provider,
+                    |_| Some(FIXTURE_GENERATION),
+                    |_| None,
+                ),
+                Ok(InitialTlsDatagram::NoSession)
+            ));
+            assert_eq!(
+                routes.next_deadline(),
+                None,
+                "refusal must neither publish nor reserve"
+            );
+        }
+
+        let result = slots.receive_initial_tls(
+            &mut routes,
+            &mut received[..meta.len],
+            InitialDatagram {
+                path,
+                now,
+                truncated: meta.truncated,
+            },
+            provider,
+            |header| {
+                admissions += 1;
+                assert_eq!(header.destination_id(), ORIGINAL_DCID);
+                Some(FIXTURE_GENERATION)
+            },
+            |owner| {
+                assert_eq!(*owner, FIXTURE_GENERATION);
                 let mut lease = storage_pool.try_acquire().unwrap();
                 assert_eq!(lease.as_ref().as_ptr(), storage_address);
-                // Supply stale data irrespective of the pool's zeroing policy.
                 lease.as_mut().fill(0xff);
                 let storage = ContiguousReceiveStorage::new(lease, 4096).unwrap();
                 let receive = BufferedRustlsCryptoReceive::initial_in(storage).unwrap();
-                let started = opened
-                    .start_pending_tls(&tls_server, params.take().unwrap(), receive)
-                    .unwrap();
-                assert_eq!(started.packet.header().as_ptr(), base);
-                assert!(started.remaining.is_empty());
-                assert_eq!(started.delivered, 0);
-                delivered_total += started.delivered;
-                routes
-                    .register(path, ORIGINAL_DCID, now, expires, started.pending)
-                    .unwrap();
+                Some(InitialTlsConfig {
+                    server: &tls_server,
+                    transport_parameters: params.take().unwrap(),
+                    receive,
+                    deadline: expires,
+                })
+            },
+        );
+        if damage {
+            assert!(matches!(
+                result,
+                Err(InitialTlsDispatchError::Continue(
+                    PendingInitialTlsError::Packet(_)
+                ))
+            ));
+            let OriginalInitialRoute::Pending(route) = routes.lookup(path, ORIGINAL_DCID, now)
+            else {
+                panic!("failed packet protection must not retire the route");
+            };
+            assert!(route.context().tls().is_some());
+            assert_eq!(route.context().history().ranges()[0].largest, 0);
+            continue;
+        }
+        let InitialTlsDatagram::Received(received) = result.unwrap() else {
+            panic!("packet must reach the pending route");
+        };
+        assert!(received.remaining.is_empty());
+        if received.started {
+            assert_eq!(received.delivered, 0);
+            assert!(matches!(
+                routes.lookup(path, ORIGINAL_DCID, now),
+                OriginalInitialRoute::Pending(_)
+            ));
+        }
+        match received.packet {
+            ReceivedLongPacket::Duplicate => {
+                assert_eq!(number, 0);
+                assert!(!received.started);
+                assert_eq!(received.delivered, 0);
             }
-            RoutedInitialMut::Existing(routed) => {
-                let context = routed.context.context_mut();
-                let result = context.receive(routed.packet);
-                if damage {
-                    assert!(matches!(result, Err(PendingInitialTlsError::Packet(_))));
+            ReceivedLongPacket::New(packet) => {
+                assert_eq!(packet.header().as_ptr(), base);
+                delivered_total += received.delivered;
+                if number + 1 == count {
+                    let OriginalInitialRoute::Pending(pending) =
+                        routes.lookup_mut(path, ORIGINAL_DCID, now)
+                    else {
+                        panic!("registered TLS state");
+                    };
+                    let mut response = Vec::new();
+                    pending
+                        .context_mut()
+                        .tls_mut()
+                        .unwrap()
+                        .write_hs(&mut response);
                     assert!(
-                        context.tls().is_some(),
-                        "failed packet protection does not poison TLS"
+                        !response.is_empty(),
+                        "the original TLS server produces its response"
                     );
-                    assert_eq!(context.history().ranges()[0].largest, 0);
-                } else {
-                    let (packet, delivered) = result.unwrap();
-                    if number == 0 {
-                        assert!(matches!(packet, ReceivedLongPacket::Duplicate));
-                        assert_eq!(delivered, 0);
-                    } else {
-                        let ReceivedLongPacket::New(packet) = packet else {
-                            panic!("new Initial");
-                        };
-                        assert_eq!(packet.header().as_ptr(), base);
-                        delivered_total += delivered;
-                        if number + 1 == count {
-                            let mut response = Vec::new();
-                            context.tls_mut().unwrap().write_hs(&mut response);
-                            assert!(
-                                !response.is_empty(),
-                                "the original TLS server produces its response"
-                            );
-                        }
-                    }
                 }
             }
-            _ => panic!("expected the pending route"),
+            _ => panic!("unexpected retired packet number"),
         }
     }
     assert_eq!(delivered_total, hello.len());
+    assert_eq!(admissions, 1, "continuations did not rerun policy");
     assert_eq!(routes.next_deadline(), Some(expires));
     let OriginalInitialRoute::Pending(pending) = routes.lookup(path, ORIGINAL_DCID, now) else {
         panic!("one caller-owned session");
