@@ -424,7 +424,7 @@ pub(super) async fn flight(
     progressed
 }
 
-struct HandshakeAckPeer {
+struct FlightAckPeer {
     numbers: quic_lattice_model::PacketNumbers,
     flight: quic_lattice_platform::packet::CryptoSendFlight,
     path: quic_lattice_model::PathAmplification,
@@ -438,14 +438,14 @@ async fn receive_server_flight(
     send: &Keys,
     receive: &Keys,
     crypto: &[u8],
-    (tls, budget, handshake_ack): (
+    (tls, budget, reply): (
         &mut Connection,
         &mut quic_lattice_model::PathAmplification,
-        Option<&mut HandshakeAckPeer>,
+        &mut FlightAckPeer,
     ),
 ) {
     use quic_lattice_model::{AckRange, PacketNumbers};
-    use quic_lattice_platform::packet::{CryptoSendFlight, V1LongPacketMut};
+    use quic_lattice_platform::packet::{CryptoSendFlight, InitialAckSender, V1LongPacketMut};
     use quic_lattice_wire::{AckFrameEncoder, FrameRef};
 
     let peer = to.local_addr().unwrap();
@@ -521,76 +521,79 @@ async fn receive_server_flight(
     assert_eq!(total, crypto.len());
     let mut accepted = 0;
     assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
-    if let Some(client) = handshake_ack {
-        assert_eq!(kind, V1PacketKind::Handshake);
-        let prefix = V1LongPrefix::new(kind, SERVER_CID, CLIENT_CID, &[]).unwrap();
-        let ack = AckFrameEncoder::new(ack.ranges(), VarInt::ZERO, None).unwrap();
-        let mut bytes = [0; 128];
-        let packet = client
+    let prefix = V1LongPrefix::new(kind, SERVER_CID, CLIENT_CID, &[]).unwrap();
+    let ack = AckFrameEncoder::new(ack.ranges(), VarInt::ZERO, None).unwrap();
+    let mut bytes = [0; 1200];
+    let sealer = RustlsPacketSealer(&receive.local);
+    let state = (&mut reply.numbers, &mut reply.path);
+    let packet = match kind {
+        V1PacketKind::Initial => reply
+            .flight
+            .seal_initial_ack(
+                &prefix,
+                (PacketNumberWidth::Two, InitialAckSender::Client),
+                &ack,
+                state,
+                Duration::ZERO,
+                (&mut bytes, &sealer),
+            )
+            .unwrap(),
+        V1PacketKind::Handshake => reply
             .flight
             .seal_handshake_ack(
                 &prefix,
                 PacketNumberWidth::Two,
                 &ack,
-                (&mut client.numbers, &mut client.path),
+                state,
                 Duration::ZERO,
-                (&mut bytes, &RustlsPacketSealer(&receive.local)),
+                (&mut bytes, &sealer),
             )
-            .unwrap();
-        to.send_to(packet.as_bytes(), from.local_addr().unwrap())
-            .await
-            .unwrap();
-        packet.commit();
-        assert_eq!(client.flight.last_ack_eliciting_send(), None);
-
-        let mut wire = [0; 128];
-        let incoming = from.recv_from(&mut wire).await.unwrap();
-        assert_eq!(incoming.peer, peer);
-        assert!(!incoming.truncated);
-        let (Some(packet), suffix) =
-            V1LongPacketMut::split_for_destination(&mut wire[..incoming.len], SERVER_CID).unwrap()
-        else {
-            panic!("Handshake ACK targets the issued server ID");
-        };
-        assert_eq!(packet.kind(), kind);
-        assert!(suffix.is_empty());
-        let ReceivedLongPacket::New(plain) = packet
-            .receive(
-                &mut client.server_receive,
-                &RustlsPacketOpener(&send.remote),
-            )
-            .unwrap()
-        else {
-            panic!("fresh authenticated Handshake ACK");
-        };
-        let (FrameRef::Ack(frame), tail) = FrameRef::parse(plain.payload()).unwrap() else {
-            panic!("single ACK, not CRYPTO");
-        };
-        assert!(tail.is_empty(), "ACK-only packets carry no padding");
-        assert_eq!(
-            frame.ranges().collect::<Vec<_>>(),
-            [AckRange {
-                smallest: 0,
-                largest: packets as u64 - 1
-            }]
-        );
-        budget.receive_attributed(incoming.len as u64);
-        flight
-            .apply_ack(frame.ranges(), |range| accepted += range.len)
-            .unwrap();
-    } else {
-        assert_eq!(kind, V1PacketKind::Initial);
-        flight
-            .apply_ack(
-                [AckRange {
-                    smallest: 0,
-                    largest: packets as u64 - 1,
-                }]
-                .into_iter(),
-                |range| accepted += range.len,
-            )
-            .unwrap();
+            .unwrap(),
+        V1PacketKind::ZeroRtt => unreachable!(),
+    };
+    assert_eq!(packet.counts_in_flight(), kind == V1PacketKind::Initial);
+    if kind == V1PacketKind::Initial {
+        assert_eq!(packet.as_bytes().len(), 1200);
     }
+    to.send_to(packet.as_bytes(), from.local_addr().unwrap())
+        .await
+        .unwrap();
+    packet.commit();
+    assert_eq!(reply.flight.last_ack_eliciting_send(), None);
+
+    let mut wire = [0; 1200];
+    let incoming = from.recv_from(&mut wire).await.unwrap();
+    assert_eq!(incoming.peer, peer);
+    assert!(!incoming.truncated);
+    let (Some(packet), suffix) =
+        V1LongPacketMut::split_for_destination(&mut wire[..incoming.len], SERVER_CID).unwrap()
+    else {
+        panic!("long ACK targets the issued server ID");
+    };
+    assert_eq!(packet.kind(), kind);
+    assert!(suffix.is_empty());
+    let ReceivedLongPacket::New(plain) = packet
+        .receive(&mut reply.server_receive, &RustlsPacketOpener(&send.remote))
+        .unwrap()
+    else {
+        panic!("fresh authenticated long ACK");
+    };
+    let (FrameRef::Ack(frame), tail) = FrameRef::parse(plain.payload()).unwrap() else {
+        panic!("ACK, not CRYPTO");
+    };
+    assert_eq!(tail.is_empty(), kind == V1PacketKind::Handshake);
+    assert!(tail.iter().all(|&byte| byte == 0), "only Initial is padded");
+    assert_eq!(
+        frame.ranges().collect::<Vec<_>>(),
+        [AckRange {
+            smallest: 0,
+            largest: packets as u64 - 1
+        }]
+    );
+    budget.receive_attributed(incoming.len as u64);
+    flight
+        .apply_ack(frame.ranges(), |range| accepted += range.len)
+        .unwrap();
     assert_eq!(accepted, crypto.len());
     assert_eq!(flight.last_ack_eliciting_send(), None);
 }
@@ -908,6 +911,18 @@ pub(super) async fn pending_initial_roundtrip(
         // Credit the known valid Initial datagrams once; the shared budget
         // is not reset when the server switches packet number spaces.
         budget.receive_attributed(count as u64 * 1200);
+        let mut initial_ack_client = FlightAckPeer {
+            numbers: quic_lattice_model::PacketNumbers::new(),
+            flight: quic_lattice_platform::packet::CryptoSendFlight::initial(1, 1),
+            path: quic_lattice_model::PathAmplification::unvalidated(),
+            server_receive: AckHistory::new(),
+        };
+        // The isolated ClientHello fixture sent those numbers before this
+        // reply journal was created. Never reuse them for the actual ACK.
+        for _ in 0..count {
+            initial_ack_client.numbers.take_next().unwrap();
+        }
+        initial_ack_client.path.validate_address();
         receive_server_flight(
             rx,
             tx,
@@ -915,7 +930,7 @@ pub(super) async fn pending_initial_roundtrip(
             pending.context().keys(),
             client.initial.keys.as_ref().unwrap(),
             &initial_flight,
-            (tls, &mut budget, None),
+            (tls, &mut budget, &mut initial_ack_client),
         )
         .await;
         let Some(KeyChange::Handshake {
@@ -924,7 +939,7 @@ pub(super) async fn pending_initial_roundtrip(
         else {
             panic!("client authenticates the server Initial flight");
         };
-        let mut ack_client = HandshakeAckPeer {
+        let mut ack_client = FlightAckPeer {
             numbers: quic_lattice_model::PacketNumbers::new(),
             flight: quic_lattice_platform::packet::CryptoSendFlight::handshake(0, 0),
             path: quic_lattice_model::PathAmplification::unvalidated(),
@@ -938,7 +953,7 @@ pub(super) async fn pending_initial_roundtrip(
             &server_handshake,
             &client_handshake,
             &handshake_flight,
-            (tls, &mut budget, Some(&mut ack_client)),
+            (tls, &mut budget, &mut ack_client),
         )
         .await;
         let mut finished = Vec::new();

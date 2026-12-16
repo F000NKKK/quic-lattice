@@ -38,6 +38,12 @@ Standalone Handshake ACKs encode directly in the outgoing datagram, without
 PADDING or a PTO obligation. UDP acceptance commits both the complete path
 charge and exact send history. Initial ACK padding policy remains separate.
 
+A standalone client Initial ACK pays for the 1200-byte datagram floor;
+server Initial ACK-only datagrams may be shorter. Padded ACKs occupy an
+in-flight slot but create neither a CRYPTO range nor a PTO obligation
+([RFC 9000 §14.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1),
+[RFC 9002 §2](https://www.rfc-editor.org/rfc/rfc9002.html#section-2)).
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and

@@ -8,8 +8,9 @@ use quic_lattice_model::{
 use quic_lattice_wire::{AckFrameEncoder, V1LongPrefix, V1PacketKind};
 
 use super::{
-    CryptoLongPacketError, HandshakeAckError, LongPacketSealing, SentCryptoLong, TrackedCryptoLong,
-    TrackedCryptoLongError, TrackedHandshakeAck, seal_handshake_ack_v1_long,
+    CryptoLongPacketError, HandshakeAckError, InitialAckSender, LongAckPacketError,
+    LongPacketSealing, SentCryptoLong, TrackedCryptoLong, TrackedCryptoLongError,
+    TrackedHandshakeAck, TrackedLongAck, seal_handshake_ack_v1_long, seal_initial_ack_v1_long,
     seal_tracked_crypto_v1_long,
 };
 
@@ -98,6 +99,31 @@ impl CryptoSendFlight {
         )
     }
 
+    /// Prepare a role-appropriate Initial ACK in the same exact history.
+    /// A padded ACK occupies a flight slot but has no CRYPTO range.
+    pub fn seal_initial_ack<'packet, 'state, P: LongPacketSealing>(
+        &'state mut self,
+        prefix: &V1LongPrefix<'_>,
+        mode: (PacketNumberWidth, InitialAckSender),
+        ack: &AckFrameEncoder<'_>,
+        (numbers, path): (&mut PacketNumbers, &'state mut PathAmplification),
+        sent_at: Duration,
+        (output, protection): (&'packet mut [u8], &P),
+    ) -> Result<TrackedLongAck<'packet, 'state>, LongAckPacketError<P::Error>> {
+        if self.space != V1PacketKind::Initial {
+            return Err(LongAckPacketError::WrongSpace);
+        }
+        seal_initial_ack_v1_long(
+            prefix,
+            mode,
+            ack,
+            (numbers, &mut self.sent, path),
+            sent_at,
+            output,
+            protection,
+        )
+    }
+
     /// Allow a confirmed standalone ACK-only packet to advance this space's
     /// exact history without an outstanding CRYPTO range or a PTO obligation.
     /// The caller still reserves path allowance for the full control datagram
@@ -123,9 +149,13 @@ impl CryptoSendFlight {
     ) -> Result<AckEvidence, ApplyAckError> {
         let mut lookup = RangeLookup::new(&self.ranges);
         let evidence = self.sent.apply_ack_with_evidence(ranges, |packet| {
-            on_acked(lookup.next(packet.number));
+            if let Some(range) = lookup.next(packet.number) {
+                on_acked(range);
+            }
         })?;
-        self.keep_outstanding();
+        if lookup.removed {
+            self.keep_outstanding();
+        }
         Ok(evidence)
     }
 
@@ -139,19 +169,25 @@ impl CryptoSendFlight {
     ) -> Option<Duration> {
         let mut lookup = RangeLookup::new(&self.ranges);
         let deadline = self.sent.detect_losses(now, thresholds, |packet, cause| {
-            on_lost(lookup.next(packet.number), cause);
+            if let Some(range) = lookup.next(packet.number) {
+                on_lost(range, cause);
+            }
         });
-        self.keep_outstanding();
+        if lookup.removed {
+            self.keep_outstanding();
+        }
         deadline
     }
 
     fn keep_outstanding(&mut self) {
-        let remaining = self.sent.outstanding();
-        if self.ranges.len() == remaining.len() {
-            return;
-        }
-        let mut remaining = remaining.peekable();
+        let mut remaining = self.sent.outstanding().peekable();
         self.ranges.retain(|range| {
+            while remaining
+                .peek()
+                .is_some_and(|packet| packet.number < range.number)
+            {
+                remaining.next();
+            }
             if remaining
                 .peek()
                 .is_some_and(|packet| packet.number == range.number)
@@ -167,21 +203,31 @@ impl CryptoSendFlight {
 
 /// Both shared recovery callbacks are in ascending order. Walk one slice,
 /// without searching or shifting the range table for each notification.
-struct RangeLookup<'a>(&'a [SentCryptoLong]);
+struct RangeLookup<'a> {
+    ranges: &'a [SentCryptoLong],
+    removed: bool,
+}
 
 impl<'a> RangeLookup<'a> {
     fn new(ranges: &'a [SentCryptoLong]) -> Self {
-        Self(ranges)
+        Self {
+            ranges,
+            removed: false,
+        }
     }
 
-    fn next(&mut self, number: PacketNumber) -> SentCryptoLong {
-        while let Some((head, tail)) = self.0.split_first() {
-            self.0 = tail;
+    fn next(&mut self, number: PacketNumber) -> Option<SentCryptoLong> {
+        while let Some((head, tail)) = self.ranges.split_first() {
+            if head.number > number {
+                break; // A padded ACK has no TLS range.
+            }
+            self.ranges = tail;
             if head.number == number {
-                return *head;
+                self.removed = true;
+                return Some(*head);
             }
         }
-        unreachable!("every outstanding CRYPTO send has one range")
+        None
     }
 }
 
@@ -246,6 +292,55 @@ mod tests {
             smallest: first,
             largest: last,
         }
+    }
+
+    #[test]
+    fn padded_ack_remains_in_flight_without_hiding_acked_crypto_range() {
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
+        let mut flight = CryptoSendFlight::initial(2, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut budget = PathAmplification::unvalidated();
+        budget.receive_attributed(800);
+        let mut output = [0; 1200];
+        let probe = Probe::default();
+        let acks = [ack(0, 0)];
+        let encoded = AckFrameEncoder::new(&acks, VarInt::ZERO, None).unwrap();
+        flight
+            .seal_initial_ack(
+                &prefix,
+                (PacketNumberWidth::Two, InitialAckSender::Client),
+                &encoded,
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        assert_eq!(flight.last_ack_eliciting_send(), None);
+        let sent = flight
+            .seal(
+                &prefix,
+                PacketNumberWidth::Two,
+                (VarInt::ZERO, b"abc"),
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        flight
+            .apply_ack([ack(1, 1)].into_iter(), |range| assert_eq!(range, sent))
+            .unwrap();
+        assert_eq!(flight.sent.outstanding().len(), 1);
+        assert!(flight.ranges.is_empty());
+        assert_eq!(flight.last_ack_eliciting_send(), None);
+        let rtt = Duration::from_millis(8);
+        let thresholds = LossThresholds::from_rtt(rtt, rtt, Duration::from_millis(1));
+        assert_eq!(
+            flight.detect_losses(Duration::from_millis(9), thresholds, |_, _| unreachable!()),
+            None
+        );
+        assert_eq!(flight.sent.outstanding().len(), 0);
     }
 
     #[test]

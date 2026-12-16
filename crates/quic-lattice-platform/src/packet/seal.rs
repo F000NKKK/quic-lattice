@@ -1,5 +1,5 @@
 use core::fmt;
-use quic_lattice_model::{PacketNumber, PacketNumberWidth};
+use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
 use quic_lattice_wire::{V1LongPrefix, V1PrefixWriteError};
 
 /// Header and payload protection for an outgoing QUIC packet space.
@@ -87,6 +87,76 @@ pub fn seal_v1_long<P: LongPacketSealing>(
     packet[start..start + payload.len()].copy_from_slice(payload);
     protect_in_place(packet, offset, number, width, payload.len(), protection)?;
     Ok(len)
+}
+
+pub(super) struct LongLayout {
+    pub(super) payload_len: usize,
+    pub(super) protected: usize,
+    pub(super) header_len: usize,
+    pub(super) len: usize,
+}
+
+/// Shared sizing for long CRYPTO and ACK payloads, including the Initial
+/// datagram floor and the protected-length varint boundary.
+pub(super) fn layout_long<P: LongPacketSealing>(
+    prefix: &V1LongPrefix<'_>,
+    width: PacketNumberWidth,
+    frame: usize,
+    output_len: usize,
+    (pad_initial, pad_sample): (bool, bool),
+    protection: &P,
+) -> Result<LongLayout, SealLongPacketError<P::Error>> {
+    let overhead = width
+        .bytes()
+        .checked_add(protection.tag_len())
+        .ok_or(SealLongPacketError::ShortOutput)?;
+    let sample_floor = 4usize
+        .checked_add(protection.sample_len())
+        .ok_or(SealLongPacketError::ShortSample)?;
+    let mut payload_len = if pad_sample {
+        frame.max(sample_floor.saturating_sub(overhead))
+    } else {
+        frame
+    };
+    if pad_initial {
+        // Start with the header width at the datagram floor. A very long token
+        // can put the actual protected length across the 1-byte varint boundary.
+        let header_at_floor = prefix
+            .encoded_len(width, V1_MIN_DATAGRAM_BYTES)
+            .map_err(SealLongPacketError::Prefix)?;
+        payload_len = payload_len.max(
+            V1_MIN_DATAGRAM_BYTES
+                .saturating_sub(header_at_floor)
+                .saturating_sub(overhead),
+        );
+    }
+
+    let mut protected = protected_size(width, payload_len, protection)?;
+    let mut header_len = prefix
+        .encoded_len(width, protected)
+        .map_err(SealLongPacketError::Prefix)?;
+    if pad_initial {
+        let missing = V1_MIN_DATAGRAM_BYTES.saturating_sub(header_len.saturating_add(protected));
+        if missing != 0 {
+            payload_len += missing;
+            protected += missing;
+            header_len = prefix
+                .encoded_len(width, protected)
+                .map_err(SealLongPacketError::Prefix)?;
+        }
+    }
+    let len = header_len
+        .checked_add(protected)
+        .ok_or(SealLongPacketError::ShortOutput)?;
+    if output_len < len {
+        return Err(SealLongPacketError::ShortOutput);
+    }
+    Ok(LongLayout {
+        payload_len,
+        protected,
+        header_len,
+        len,
+    })
 }
 
 pub(super) fn protected_size<P: LongPacketSealing>(

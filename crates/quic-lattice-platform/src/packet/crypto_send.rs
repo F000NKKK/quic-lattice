@@ -1,13 +1,15 @@
 use core::{fmt, time::Duration};
 use quic_lattice_model::{
     PacketNumber, PacketNumberWidth, PacketNumbers, PathAmplification, PathDatagramReservation,
-    RecordSendError, SentPacket, SentPacketReservation, SentPackets, V1_MIN_DATAGRAM_BYTES, VarInt,
+    RecordSendError, SentPacket, SentPacketReservation, SentPackets, VarInt,
 };
 use quic_lattice_wire::{
     CryptoEncodeError, V1LongPrefix, V1PacketKind, crypto_encoded_len, encode_crypto,
 };
 
-use super::seal::{LongPacketSealing, SealLongPacketError, protect_in_place, protected_size};
+use super::seal::{
+    LongLayout, LongPacketSealing, SealLongPacketError, layout_long, protect_in_place,
+};
 
 /// Failure preparing a CRYPTO frame in a protected QUIC v1 long packet.
 #[derive(Debug)]
@@ -102,13 +104,6 @@ impl TrackedCryptoLong<'_, '_> {
     }
 }
 
-struct Layout {
-    payload_len: usize,
-    protected: usize,
-    header_len: usize,
-    len: usize,
-}
-
 fn layout<P: LongPacketSealing>(
     prefix: &V1LongPrefix<'_>,
     width: PacketNumberWidth,
@@ -116,70 +111,21 @@ fn layout<P: LongPacketSealing>(
     crypto_len: usize,
     output_len: usize,
     protection: &P,
-) -> Result<Layout, CryptoLongPacketError<P::Error>> {
+) -> Result<LongLayout, CryptoLongPacketError<P::Error>> {
     if prefix.kind() == V1PacketKind::ZeroRtt {
         return Err(CryptoLongPacketError::WrongSpace);
     }
 
     let frame = crypto_encoded_len(offset, crypto_len).map_err(CryptoLongPacketError::Frame)?;
-    let overhead =
-        width
-            .bytes()
-            .checked_add(protection.tag_len())
-            .ok_or(CryptoLongPacketError::Seal(
-                SealLongPacketError::ShortOutput,
-            ))?;
-    let sample_floor =
-        4usize
-            .checked_add(protection.sample_len())
-            .ok_or(CryptoLongPacketError::Seal(
-                SealLongPacketError::ShortSample,
-            ))?;
-    let mut payload_len = frame.max(sample_floor.saturating_sub(overhead));
-    if prefix.kind() == V1PacketKind::Initial {
-        // Start with the header width at the datagram floor. A very long token
-        // can put the actual protected length across the 1-byte varint boundary.
-        let header_at_floor = prefix
-            .encoded_len(width, V1_MIN_DATAGRAM_BYTES)
-            .map_err(|error| CryptoLongPacketError::Seal(SealLongPacketError::Prefix(error)))?;
-        payload_len = payload_len.max(
-            V1_MIN_DATAGRAM_BYTES
-                .saturating_sub(header_at_floor)
-                .saturating_sub(overhead),
-        );
-    }
-
-    let mut protected =
-        protected_size(width, payload_len, protection).map_err(CryptoLongPacketError::Seal)?;
-    let mut header_len = prefix
-        .encoded_len(width, protected)
-        .map_err(|error| CryptoLongPacketError::Seal(SealLongPacketError::Prefix(error)))?;
-    if prefix.kind() == V1PacketKind::Initial {
-        let missing = V1_MIN_DATAGRAM_BYTES.saturating_sub(header_len.saturating_add(protected));
-        if missing != 0 {
-            payload_len += missing;
-            protected += missing;
-            header_len = prefix
-                .encoded_len(width, protected)
-                .map_err(|error| CryptoLongPacketError::Seal(SealLongPacketError::Prefix(error)))?;
-        }
-    }
-    let len = header_len
-        .checked_add(protected)
-        .ok_or(CryptoLongPacketError::Seal(
-            SealLongPacketError::ShortOutput,
-        ))?;
-    if output_len < len {
-        return Err(CryptoLongPacketError::Seal(
-            SealLongPacketError::ShortOutput,
-        ));
-    }
-    Ok(Layout {
-        payload_len,
-        protected,
-        header_len,
-        len,
-    })
+    layout_long(
+        prefix,
+        width,
+        frame,
+        output_len,
+        (prefix.kind() == V1PacketKind::Initial, true),
+        protection,
+    )
+    .map_err(CryptoLongPacketError::Seal)
 }
 
 /// Reserve and protect one standalone Initial or Handshake CRYPTO datagram.
@@ -277,13 +223,13 @@ fn seal_preflighted<'packet, P: LongPacketSealing>(
     prefix: &V1LongPrefix<'_>,
     (
         width,
-        Layout {
+        LongLayout {
             payload_len,
             protected,
             header_len,
             len,
         },
-    ): (PacketNumberWidth, Layout),
+    ): (PacketNumberWidth, LongLayout),
     (offset, crypto): (VarInt, &[u8]),
     numbers: &mut PacketNumbers,
     output: &'packet mut [u8],

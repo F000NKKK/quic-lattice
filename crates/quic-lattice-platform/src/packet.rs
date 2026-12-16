@@ -11,7 +11,10 @@ mod crypto_receive;
 pub use crypto_receive::{BufferedRustlsCryptoReceive, CryptoReceiveError, RustlsCryptoReceive};
 
 mod ack_long;
-pub use ack_long::{HandshakeAckError, TrackedHandshakeAck, seal_handshake_ack_v1_long};
+pub use ack_long::{
+    HandshakeAckError, InitialAckSender, LongAckPacketError, TrackedHandshakeAck, TrackedLongAck,
+    seal_handshake_ack_v1_long, seal_initial_ack_v1_long,
+};
 
 mod crypto_flight;
 pub use crypto_flight::{CryptoSendFlight, RecoverableCryptoLong};

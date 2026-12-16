@@ -88,18 +88,15 @@ pub struct SentPacketReservation<'a> {
     journal: &'a mut SentPackets,
     packet: SentPacket,
     gap: Option<AckRange>,
+    in_flight: bool,
     ack_eliciting: bool,
 }
 
 impl SentPacketReservation<'_> {
     /// Records a successfully sent packet. No new check or allocation is needed.
     pub fn commit(self) {
-        self.journal.finish_record(
-            self.packet,
-            self.gap,
-            self.ack_eliciting,
-            self.ack_eliciting,
-        );
+        self.journal
+            .finish_record(self.packet, self.gap, self.in_flight, self.ack_eliciting);
     }
 }
 
@@ -154,7 +151,7 @@ impl SentPackets {
         &mut self,
         packet: SentPacket,
     ) -> Result<SentPacketReservation<'_>, RecordSendError> {
-        self.reserve(packet, true)
+        self.reserve(packet, true, true)
     }
 
     /// Reserves an ACK-only send with no PADDING or ACK-eliciting frames.
@@ -165,19 +162,30 @@ impl SentPackets {
         &mut self,
         packet: SentPacket,
     ) -> Result<SentPacketReservation<'_>, RecordSendError> {
-        self.reserve(packet, false)
+        self.reserve(packet, false, false)
+    }
+
+    /// Reserves an ACK plus PADDING: it counts in flight but cannot arm PTO.
+    /// The caller still accounts the exact datagram size for congestion.
+    pub fn reserve_padded_ack_send(
+        &mut self,
+        packet: SentPacket,
+    ) -> Result<SentPacketReservation<'_>, RecordSendError> {
+        self.reserve(packet, true, false)
     }
 
     fn reserve(
         &mut self,
         packet: SentPacket,
+        in_flight: bool,
         ack_eliciting: bool,
     ) -> Result<SentPacketReservation<'_>, RecordSendError> {
-        let gap = self.prepare_record(packet, ack_eliciting)?;
+        let gap = self.prepare_record(packet, in_flight)?;
         Ok(SentPacketReservation {
             journal: self,
             packet,
             gap,
+            in_flight,
             ack_eliciting,
         })
     }

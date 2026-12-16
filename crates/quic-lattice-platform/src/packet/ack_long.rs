@@ -6,12 +6,12 @@ use quic_lattice_model::{
 };
 use quic_lattice_wire::{AckEncodeError, AckFrameEncoder, V1LongPrefix, V1PacketKind};
 
-use super::seal::{LongPacketSealing, SealLongPacketError, protect_in_place, protected_size};
+use super::seal::{LongPacketSealing, SealLongPacketError, layout_long, protect_in_place};
 
-/// Failure preparing a standalone Handshake ACK-only datagram.
+/// Failure preparing a standalone Initial or Handshake ACK datagram.
 #[derive(Debug)]
-pub enum HandshakeAckError<E> {
-    /// Initial has separate datagram padding requirements; 0-RTT forbids ACK.
+pub enum LongAckPacketError<E> {
+    /// Sender policy does not match the packet space; 0-RTT forbids ACK.
     WrongSpace,
     /// The prepared ACK could not be written.
     Frame(AckEncodeError),
@@ -19,49 +19,70 @@ pub enum HandshakeAckError<E> {
     AmplificationLimited,
     /// Send-history admission refused the packet number or timestamp.
     Journal(RecordSendError),
-    /// The Handshake packet number allocator is exhausted.
+    /// The selected packet number allocator is exhausted.
     NumberExhausted,
     /// Packet size preflight or protection failed.
     Seal(SealLongPacketError<E>),
 }
 
-impl<E: fmt::Display> fmt::Display for HandshakeAckError<E> {
+impl<E: fmt::Display> fmt::Display for LongAckPacketError<E> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WrongSpace => out.write_str("QUIC ACK-only packet requires Handshake space"),
+            Self::WrongSpace => out.write_str("QUIC ACK policy does not match the packet space"),
             Self::Frame(error) => fmt::Display::fmt(error, out),
             Self::AmplificationLimited => out.write_str("QUIC path amplification limit"),
             Self::Journal(error) => {
                 write!(out, "QUIC send journal refused ACK admission: {error:?}")
             }
-            Self::NumberExhausted => out.write_str("QUIC Handshake packet numbers exhausted"),
+            Self::NumberExhausted => out.write_str("QUIC long ACK packet numbers exhausted"),
             Self::Seal(error) => fmt::Display::fmt(error, out),
         }
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for HandshakeAckError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for LongAckPacketError<E> {}
 
-/// Protected Handshake ACK with the full UDP allowance and journal held.
+/// Protected long ACK with the full UDP allowance and journal held.
 #[must_use = "commit after UDP accepts the whole datagram, or drop when definitely unsent"]
-pub struct TrackedHandshakeAck<'packet, 'state> {
+pub struct TrackedLongAck<'packet, 'state> {
     bytes: &'packet [u8],
+    padded: bool,
     path: PathDatagramReservation<'state>,
     journal: SentPacketReservation<'state>,
 }
 
-impl TrackedHandshakeAck<'_, '_> {
+impl TrackedLongAck<'_, '_> {
     /// Exact datagram bytes.
     pub const fn as_bytes(&self) -> &[u8] {
         self.bytes
     }
 
-    /// Records a fully accepted UDP send without an in-flight packet or PTO.
+    /// Whether this datagram carries PADDING and therefore counts in flight.
+    pub const fn counts_in_flight(&self) -> bool {
+        self.padded
+    }
+
+    /// Records a fully accepted UDP send. Neither form starts PTO.
     /// Drop only if definitely unsent; its packet number remains consumed.
     pub fn commit(self) {
         self.path.commit();
         self.journal.commit();
     }
+}
+
+/// Backward-compatible name for a Handshake acknowledgment error.
+pub type HandshakeAckError<E> = LongAckPacketError<E>;
+
+/// Backward-compatible name for a tracked Handshake acknowledgment.
+pub type TrackedHandshakeAck<'packet, 'state> = TrackedLongAck<'packet, 'state>;
+
+/// Role-specific datagram policy for a standalone Initial ACK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitialAckSender {
+    /// A client must pad an Initial datagram to the v1 minimum.
+    Client,
+    /// The server may send a shorter ACK-only Initial datagram.
+    Server,
 }
 
 /// Encode one Handshake ACK directly into caller-owned UDP storage.
@@ -86,36 +107,104 @@ pub fn seal_handshake_ack_v1_long<'packet, 'state, P: LongPacketSealing>(
     if prefix.kind() != V1PacketKind::Handshake {
         return Err(HandshakeAckError::WrongSpace);
     }
-    let payload_len = ack.encoded_len();
-    let protected =
-        protected_size(width, payload_len, protection).map_err(HandshakeAckError::Seal)?;
-    let offset = prefix
-        .encoded_len(width, protected)
-        .map_err(|error| HandshakeAckError::Seal(SealLongPacketError::Prefix(error)))?;
-    let length = offset
-        .checked_add(protected)
-        .ok_or(HandshakeAckError::Seal(SealLongPacketError::ShortOutput))?;
-    let output = output
-        .get_mut(..length)
-        .ok_or(HandshakeAckError::Seal(SealLongPacketError::ShortOutput))?;
-    let number = numbers.peek().ok_or(HandshakeAckError::NumberExhausted)?;
+    seal_long_ack(
+        prefix,
+        (width, false),
+        ack,
+        (numbers, journal, path),
+        sent_at,
+        output,
+        protection,
+    )
+}
+
+/// Encode an Initial ACK using the selected sender's UDP padding policy.
+/// The client reserves an in-flight slot only when PADDING was added; the
+/// server has no minimum datagram size for a non-eliciting ACK. Neither arms PTO.
+pub fn seal_initial_ack_v1_long<'packet, 'state, P: LongPacketSealing>(
+    prefix: &V1LongPrefix<'_>,
+    (width, sender): (PacketNumberWidth, InitialAckSender),
+    ack: &AckFrameEncoder<'_>,
+    state: (
+        &mut PacketNumbers,
+        &'state mut SentPackets,
+        &'state mut PathAmplification,
+    ),
+    sent_at: Duration,
+    output: &'packet mut [u8],
+    protection: &P,
+) -> Result<TrackedLongAck<'packet, 'state>, LongAckPacketError<P::Error>> {
+    if prefix.kind() != V1PacketKind::Initial {
+        return Err(LongAckPacketError::WrongSpace);
+    }
+    seal_long_ack(
+        prefix,
+        (width, sender == InitialAckSender::Client),
+        ack,
+        state,
+        sent_at,
+        output,
+        protection,
+    )
+}
+
+fn seal_long_ack<'packet, 'state, P: LongPacketSealing>(
+    prefix: &V1LongPrefix<'_>,
+    (width, pad_initial): (PacketNumberWidth, bool),
+    ack: &AckFrameEncoder<'_>,
+    (numbers, journal, path): (
+        &mut PacketNumbers,
+        &'state mut SentPackets,
+        &'state mut PathAmplification,
+    ),
+    sent_at: Duration,
+    output: &'packet mut [u8],
+    protection: &P,
+) -> Result<TrackedLongAck<'packet, 'state>, LongAckPacketError<P::Error>> {
+    let frame = ack.encoded_len();
+    let layout = layout_long(
+        prefix,
+        width,
+        frame,
+        output.len(),
+        (pad_initial, pad_initial),
+        protection,
+    )
+    .map_err(LongAckPacketError::Seal)?;
+    let padded = layout.payload_len != frame;
+    let output = &mut output[..layout.len];
+    let number = numbers.peek().ok_or(LongAckPacketError::NumberExhausted)?;
     let path = path
-        .reserve(length as u64)
-        .ok_or(HandshakeAckError::AmplificationLimited)?;
-    let journal = journal
-        .reserve_ack_only_send(SentPacket { number, sent_at })
-        .map_err(HandshakeAckError::Journal)?;
+        .reserve(layout.len as u64)
+        .ok_or(LongAckPacketError::AmplificationLimited)?;
+    let sent = SentPacket { number, sent_at };
+    let journal = if padded {
+        journal.reserve_padded_ack_send(sent)
+    } else {
+        journal.reserve_ack_only_send(sent)
+    }
+    .map_err(LongAckPacketError::Journal)?;
     let body = prefix
-        .write(width, protected, output)
-        .map_err(|error| HandshakeAckError::Seal(SealLongPacketError::Prefix(error)))?;
-    ack.write(&mut body[width.bytes()..width.bytes() + payload_len])
-        .map_err(HandshakeAckError::Frame)?;
+        .write(width, layout.protected, output)
+        .map_err(|error| LongAckPacketError::Seal(SealLongPacketError::Prefix(error)))?;
+    let payload = &mut body[width.bytes()..width.bytes() + layout.payload_len];
+    let (frame_bytes, padding) = payload.split_at_mut(frame);
+    ack.write(frame_bytes).map_err(LongAckPacketError::Frame)?;
+    padding.fill(0);
     let used = numbers.take_next();
     debug_assert_eq!(used, Some(number));
-    protect_in_place(output, offset, number, width, payload_len, protection)
-        .map_err(HandshakeAckError::Seal)?;
-    Ok(TrackedHandshakeAck {
+    protect_in_place(
+        output,
+        layout.header_len,
+        number,
+        width,
+        layout.payload_len,
+        protection,
+    )
+    .map_err(LongAckPacketError::Seal)?;
+    Ok(TrackedLongAck {
         bytes: output,
+        padded,
         path,
         journal,
     })
@@ -150,7 +239,8 @@ mod tests {
             data: &mut [u8],
             _: &mut [u8],
         ) -> io::Result<()> {
-            assert_eq!(data, [2, 1, 0, 0, 0]);
+            assert_eq!(&data[..5], &[2, 1, 0, 0, 0]);
+            assert!(data[5..].iter().all(|&byte| byte == 0));
             self.calls.set(self.calls.get() + 1);
             if self.fail {
                 Err(io::Error::other("test"))
@@ -161,6 +251,108 @@ mod tests {
         fn protect_header(&self, _: &[u8], _: &mut u8, _: &mut [u8]) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn client_padding_uses_one_flight_slot_without_arming_pto_but_server_ack_does_not() {
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
+        let ack = AckFrameEncoder::new(
+            &[AckRange {
+                smallest: 1,
+                largest: 1,
+            }],
+            VarInt::ZERO,
+            None,
+        )
+        .unwrap();
+        let mut numbers = PacketNumbers::new();
+        let mut journal = SentPackets::with_exact_history(1, 0);
+        let mut path = PathAmplification::unvalidated();
+        let mut bytes = [0x5a; 1220];
+        let width = PacketNumberWidth::One;
+        let probe = Probe {
+            calls: Cell::new(0),
+            sample: 16,
+            fail: false,
+        };
+        path.receive_attributed(399);
+        assert!(matches!(
+            seal_initial_ack_v1_long(
+                &prefix,
+                (width, InitialAckSender::Client),
+                &ack,
+                (&mut numbers, &mut journal, &mut path),
+                Duration::ZERO,
+                &mut bytes,
+                &probe
+            ),
+            Err(LongAckPacketError::AmplificationLimited)
+        ));
+        assert_eq!(bytes, [0x5a; 1220]);
+        assert_eq!(numbers.peek().unwrap().get(), 0);
+        path.receive_attributed(201);
+        let client = seal_initial_ack_v1_long(
+            &prefix,
+            (width, InitialAckSender::Client),
+            &ack,
+            (&mut numbers, &mut journal, &mut path),
+            Duration::ZERO,
+            &mut bytes,
+            &probe,
+        )
+        .unwrap();
+        assert_eq!(client.as_bytes().len(), 1200);
+        assert!(client.counts_in_flight());
+        client.commit();
+        assert_eq!(path.remaining(), Some(600));
+        assert_eq!(journal.outstanding().len(), 1);
+        assert_eq!(journal.last_ack_eliciting_send(), None);
+        let previous = bytes;
+        path.receive_attributed(400);
+        assert!(matches!(
+            seal_initial_ack_v1_long(
+                &prefix,
+                (width, InitialAckSender::Client),
+                &ack,
+                (&mut numbers, &mut journal, &mut path),
+                Duration::ZERO,
+                &mut bytes,
+                &probe
+            ),
+            Err(LongAckPacketError::Journal(RecordSendError::Full))
+        ));
+        assert_eq!(bytes, previous);
+        assert_eq!(numbers.peek().unwrap().get(), 1);
+        assert_eq!(path.remaining(), Some(1800));
+        let server = seal_initial_ack_v1_long(
+            &prefix,
+            (width, InitialAckSender::Server),
+            &ack,
+            (&mut numbers, &mut journal, &mut path),
+            Duration::ZERO,
+            &mut bytes,
+            &probe,
+        )
+        .unwrap();
+        let length = server.as_bytes().len();
+        assert!(length < 1200);
+        assert!(!server.counts_in_flight());
+        server.commit();
+        assert_eq!(path.remaining(), Some(1800 - length as u64));
+        assert_eq!(journal.outstanding().len(), 1);
+        let result = journal
+            .apply_ack_with_evidence(
+                [AckRange {
+                    smallest: 0,
+                    largest: 1,
+                }]
+                .into_iter(),
+                |packet| assert_eq!(packet.number.get(), 0),
+            )
+            .unwrap();
+        assert!(!result.newly_acked_ack_eliciting);
+        assert_eq!(result.largest_newly_acked, None);
+        assert_eq!(journal.outstanding().len(), 0);
     }
 
     #[test]
