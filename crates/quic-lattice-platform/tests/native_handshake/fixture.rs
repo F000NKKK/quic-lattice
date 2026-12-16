@@ -424,6 +424,13 @@ pub(super) async fn flight(
     progressed
 }
 
+struct HandshakeAckPeer {
+    numbers: quic_lattice_model::PacketNumbers,
+    flight: quic_lattice_platform::packet::CryptoSendFlight,
+    path: quic_lattice_model::PathAmplification,
+    server_receive: AckHistory<8>,
+}
+
 async fn receive_server_flight(
     from: &impl UdpSocket,
     to: &impl UdpSocket,
@@ -431,10 +438,15 @@ async fn receive_server_flight(
     send: &Keys,
     receive: &Keys,
     crypto: &[u8],
-    (tls, budget): (&mut Connection, &mut quic_lattice_model::PathAmplification),
+    (tls, budget, handshake_ack): (
+        &mut Connection,
+        &mut quic_lattice_model::PathAmplification,
+        Option<&mut HandshakeAckPeer>,
+    ),
 ) {
     use quic_lattice_model::{AckRange, PacketNumbers};
     use quic_lattice_platform::packet::{CryptoSendFlight, V1LongPacketMut};
+    use quic_lattice_wire::{AckFrameEncoder, FrameRef};
 
     let peer = to.local_addr().unwrap();
     let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
@@ -508,22 +520,79 @@ async fn receive_server_flight(
     }
     assert_eq!(total, crypto.len());
     let mut accepted = 0;
-    flight
-        .apply_ack(
+    assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
+    if let Some(client) = handshake_ack {
+        assert_eq!(kind, V1PacketKind::Handshake);
+        let prefix = V1LongPrefix::new(kind, SERVER_CID, CLIENT_CID, &[]).unwrap();
+        let ack = AckFrameEncoder::new(ack.ranges(), VarInt::ZERO, None).unwrap();
+        let mut bytes = [0; 128];
+        let packet = client
+            .flight
+            .seal_handshake_ack(
+                &prefix,
+                PacketNumberWidth::Two,
+                &ack,
+                (&mut client.numbers, &mut client.path),
+                Duration::ZERO,
+                (&mut bytes, &RustlsPacketSealer(&receive.local)),
+            )
+            .unwrap();
+        to.send_to(packet.as_bytes(), from.local_addr().unwrap())
+            .await
+            .unwrap();
+        packet.commit();
+        assert_eq!(client.flight.last_ack_eliciting_send(), None);
+
+        let mut wire = [0; 128];
+        let incoming = from.recv_from(&mut wire).await.unwrap();
+        assert_eq!(incoming.peer, peer);
+        assert!(!incoming.truncated);
+        let (Some(packet), suffix) =
+            V1LongPacketMut::split_for_destination(&mut wire[..incoming.len], SERVER_CID).unwrap()
+        else {
+            panic!("Handshake ACK targets the issued server ID");
+        };
+        assert_eq!(packet.kind(), kind);
+        assert!(suffix.is_empty());
+        let ReceivedLongPacket::New(plain) = packet
+            .receive(
+                &mut client.server_receive,
+                &RustlsPacketOpener(&send.remote),
+            )
+            .unwrap()
+        else {
+            panic!("fresh authenticated Handshake ACK");
+        };
+        let (FrameRef::Ack(frame), tail) = FrameRef::parse(plain.payload()).unwrap() else {
+            panic!("single ACK, not CRYPTO");
+        };
+        assert!(tail.is_empty(), "ACK-only packets carry no padding");
+        assert_eq!(
+            frame.ranges().collect::<Vec<_>>(),
             [AckRange {
                 smallest: 0,
-                largest: packets as u64 - 1,
+                largest: packets as u64 - 1
             }]
-            .into_iter(),
-            |range| {
-                accepted += range.len;
-            },
-        )
-        .unwrap();
-    // This ACK is supplied by the fixture after all UDP deliveries.
+        );
+        budget.receive_attributed(incoming.len as u64);
+        flight
+            .apply_ack(frame.ranges(), |range| accepted += range.len)
+            .unwrap();
+    } else {
+        assert_eq!(kind, V1PacketKind::Initial);
+        flight
+            .apply_ack(
+                [AckRange {
+                    smallest: 0,
+                    largest: packets as u64 - 1,
+                }]
+                .into_iter(),
+                |range| accepted += range.len,
+            )
+            .unwrap();
+    }
     assert_eq!(accepted, crypto.len());
     assert_eq!(flight.last_ack_eliciting_send(), None);
-    assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
 }
 
 pub(super) async fn pending_initial_roundtrip(
@@ -846,7 +915,7 @@ pub(super) async fn pending_initial_roundtrip(
             pending.context().keys(),
             client.initial.keys.as_ref().unwrap(),
             &initial_flight,
-            (tls, &mut budget),
+            (tls, &mut budget, None),
         )
         .await;
         let Some(KeyChange::Handshake {
@@ -855,6 +924,13 @@ pub(super) async fn pending_initial_roundtrip(
         else {
             panic!("client authenticates the server Initial flight");
         };
+        let mut ack_client = HandshakeAckPeer {
+            numbers: quic_lattice_model::PacketNumbers::new(),
+            flight: quic_lattice_platform::packet::CryptoSendFlight::handshake(0, 0),
+            path: quic_lattice_model::PathAmplification::unvalidated(),
+            server_receive: AckHistory::new(),
+        };
+        ack_client.path.validate_address();
         receive_server_flight(
             rx,
             tx,
@@ -862,7 +938,7 @@ pub(super) async fn pending_initial_roundtrip(
             &server_handshake,
             &client_handshake,
             &handshake_flight,
-            (tls, &mut budget),
+            (tls, &mut budget, Some(&mut ack_client)),
         )
         .await;
         let mut finished = Vec::new();
@@ -882,7 +958,7 @@ pub(super) async fn pending_initial_roundtrip(
         let mut datagram = [0; 1200];
         let len = seal_v1_long(
             &prefix,
-            PacketNumber::new(0).unwrap(),
+            ack_client.numbers.take_next().unwrap(),
             width,
             &frames[..frame_len],
             &mut datagram,
@@ -892,7 +968,7 @@ pub(super) async fn pending_initial_roundtrip(
         let mut data = [0; 4096];
         let mut bitmap = [0; 512];
         let mut receive = RustlsCryptoReceive::handshake(&mut data, &mut bitmap).unwrap();
-        let mut history = AckHistory::<8>::new();
+        let mut history = ack_client.server_receive;
         use quic_lattice_platform::routing::{
             HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError,
         };
@@ -1019,7 +1095,13 @@ pub(super) async fn pending_initial_roundtrip(
                     ))
                 ));
                 assert_eq!(buf[..len], datagram[..len]);
-                assert!(history.ranges().is_empty());
+                assert_eq!(
+                    history.ranges(),
+                    [quic_lattice_model::AckRange {
+                        smallest: 0,
+                        largest: 0
+                    }]
+                );
                 assert!(state.tls().unwrap().is_handshaking());
                 continue;
             }
@@ -1030,7 +1112,13 @@ pub(super) async fn pending_initial_roundtrip(
                         PendingInitialTlsError::Packet(_)
                     ))
                 ));
-                assert!(history.ranges().is_empty());
+                assert_eq!(
+                    history.ranges(),
+                    [quic_lattice_model::AckRange {
+                        smallest: 0,
+                        largest: 0
+                    }]
+                );
                 assert!(state.tls().unwrap().is_handshaking());
                 continue;
             }
@@ -1047,6 +1135,13 @@ pub(super) async fn pending_initial_roundtrip(
                 assert!(matches!(packet, ReceivedLongPacket::Duplicate));
             }
             assert!(!state.tls().unwrap().is_handshaking());
+            assert_eq!(
+                history.ranges(),
+                [quic_lattice_model::AckRange {
+                    smallest: 0,
+                    largest: 1
+                }]
+            );
             assert_eq!(state.history().ranges()[0].largest, (count - 1) as u64);
         }
         let mut live = LocalConnectionIds::new(1).unwrap();

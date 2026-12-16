@@ -5,11 +5,12 @@ use quic_lattice_model::{
     PacketNumberWidth, PacketNumbers, PathAmplification, RecordSendError, SentPacket,
     SentPacketReservation, SentPackets, VarInt,
 };
-use quic_lattice_wire::{V1LongPrefix, V1PacketKind};
+use quic_lattice_wire::{AckFrameEncoder, V1LongPrefix, V1PacketKind};
 
 use super::{
-    CryptoLongPacketError, LongPacketSealing, SentCryptoLong, TrackedCryptoLong,
-    TrackedCryptoLongError, seal_tracked_crypto_v1_long,
+    CryptoLongPacketError, HandshakeAckError, LongPacketSealing, SentCryptoLong, TrackedCryptoLong,
+    TrackedCryptoLongError, TrackedHandshakeAck, seal_handshake_ack_v1_long,
+    seal_tracked_crypto_v1_long,
 };
 
 /// Exact send and CRYPTO range history for one Initial or Handshake space.
@@ -70,6 +71,31 @@ impl CryptoSendFlight {
             packet,
             ranges: &mut self.ranges,
         })
+    }
+
+    /// Prepare a protected ACK in this same bounded Handshake send history.
+    /// No outstanding CRYPTO slot or PTO obligation is created.
+    pub fn seal_handshake_ack<'packet, 'state, P: LongPacketSealing>(
+        &'state mut self,
+        prefix: &V1LongPrefix<'_>,
+        width: PacketNumberWidth,
+        ack: &AckFrameEncoder<'_>,
+        (numbers, path): (&mut PacketNumbers, &'state mut PathAmplification),
+        sent_at: Duration,
+        (output, protection): (&'packet mut [u8], &P),
+    ) -> Result<TrackedHandshakeAck<'packet, 'state>, HandshakeAckError<P::Error>> {
+        if self.space != V1PacketKind::Handshake {
+            return Err(HandshakeAckError::WrongSpace);
+        }
+        seal_handshake_ack_v1_long(
+            prefix,
+            width,
+            ack,
+            (numbers, &mut self.sent, path),
+            sent_at,
+            output,
+            protection,
+        )
     }
 
     /// Allow a confirmed standalone ACK-only packet to advance this space's

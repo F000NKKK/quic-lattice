@@ -34,6 +34,10 @@ reports with the exact TLS byte ranges. It reuses the bounded packet journal
 and processes range metadata in linear passes; the driver still owns the
 TLS byte buffer, duplicate-range policy, and scheduling a retry.
 
+Standalone Handshake ACKs encode directly in the outgoing datagram, without
+PADDING or a PTO obligation. UDP acceptance commits both the complete path
+charge and exact send history. Initial ACK padding policy remains separate.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and
