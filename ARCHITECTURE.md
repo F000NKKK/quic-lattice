@@ -49,6 +49,12 @@ minimum-MTU proof promotes the candidate and yields the old path handle.
 The driver owns preconditions for staging, fresh connection IDs, and route
 retention/recovery state.
 
+NEW_CONNECTION_ID and RETIRE_CONNECTION_ID are wire views. An advertisement
+borrows its ID and reset token and checks their bounds before exposure, along
+with the ordering of its sequence and retirement fields. The driver owns the
+bounded set of live IDs, uniqueness/retirement policy, and socket lookup.
+See [RFC 9000 §§19.15–19.16](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.15).
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

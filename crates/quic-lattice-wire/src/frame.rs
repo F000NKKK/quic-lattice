@@ -2,10 +2,13 @@ use core::fmt;
 use quic_lattice_model::{StreamId, VarInt};
 
 use crate::connection_close::{APPLICATION_CLOSE, TRANSPORT_CLOSE};
+use crate::connection_id_frame::{NEW_CONNECTION_ID, RETIRE_CONNECTION_ID};
 use crate::flow_credit::{MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS_BIDI, MAX_STREAMS_UNI};
 use crate::path_probe::{PATH_CHALLENGE, PATH_RESPONSE};
 use crate::stream_control::{RESET_STREAM, STOP_SENDING};
-use crate::{AckFrameRef, ConnectionCloseRef, FlowCredit, PathProbe, StreamControl};
+use crate::{
+    AckFrameRef, ConnectionCloseRef, ConnectionIdFrame, FlowCredit, PathProbe, StreamControl,
+};
 
 pub(crate) const STREAM_FRAME_BASE: u8 = 0x08;
 pub(crate) const STREAM_FRAME_FIN: u8 = 0x01;
@@ -51,6 +54,8 @@ pub enum FrameRef<'a> {
     Credit(FlowCredit),
     /// Connection-wide close, with reason bytes borrowed from the packet.
     ConnectionClose(ConnectionCloseRef<'a>),
+    /// A connection-ID advertisement or retirement.
+    ConnectionId(ConnectionIdFrame<'a>),
     /// A borrowed reachability challenge or its response.
     PathProbe(PathProbe<'a>),
     /// The server's handshake confirmation marker.
@@ -88,6 +93,10 @@ impl<'a> FrameRef<'a> {
             MAX_DATA | MAX_STREAM_DATA | MAX_STREAMS_BIDI | MAX_STREAMS_UNI => {
                 let (credit, tail) = FlowCredit::decode(kind.get(), rest)?;
                 (Self::Credit(credit), tail)
+            }
+            kind @ (NEW_CONNECTION_ID | RETIRE_CONNECTION_ID) => {
+                let (update, tail) = ConnectionIdFrame::decode(kind, rest)?;
+                (Self::ConnectionId(update), tail)
             }
             kind @ (PATH_CHALLENGE | PATH_RESPONSE) => {
                 let (probe, tail) = PathProbe::decode(kind, rest)?;
@@ -174,6 +183,10 @@ pub enum FrameError {
     StreamRange,
     /// MAX_STREAMS exceeds the maximum count for one direction.
     StreamCountRange,
+    /// An advertised connection ID is outside the permitted length range.
+    ConnectionIdLength,
+    /// NEW_CONNECTION_ID would retire past its own sequence.
+    ConnectionIdRetirementOrder,
     /// An acknowledgment range extends before packet zero.
     AckRange,
 }
@@ -189,6 +202,10 @@ impl fmt::Display for FrameError {
             Self::CryptoRange => out.write_str("QUIC CRYPTO data exceeds the 62-bit stream bound"),
             Self::StreamRange => out.write_str("QUIC STREAM data exceeds the 62-bit stream bound"),
             Self::StreamCountRange => out.write_str("QUIC MAX_STREAMS count exceeds 2^60"),
+            Self::ConnectionIdLength => out.write_str("invalid QUIC NEW_CONNECTION_ID length"),
+            Self::ConnectionIdRetirementOrder => {
+                out.write_str("QUIC Retire Prior To exceeds sequence")
+            }
             Self::AckRange => out.write_str("QUIC ACK range extends before packet zero"),
         }
     }

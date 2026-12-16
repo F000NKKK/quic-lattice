@@ -8,7 +8,9 @@ use quic_lattice_platform::packet::{
     LongPacketSealing, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer, ShortHeader,
     StreamChunk, receive_v1_short, seal_v1_short_in_place,
 };
-use quic_lattice_wire::{FrameRef, PathProbe, StreamFrameEncoder};
+use quic_lattice_wire::{
+    ConnectionIdFrame, FrameRef, NewConnectionId, PathProbe, StreamFrameEncoder,
+};
 use transport_lattice::platform::UdpSocket;
 
 use super::Peer;
@@ -90,10 +92,44 @@ pub(super) async fn exchange(
     let route = (tx.local_addr().unwrap(), rx.local_addr().unwrap());
     let old_route = (route.0, old_rx.local_addr().unwrap());
     assert_ne!(route, old_route);
-    // The test provisions spare connection IDs explicitly; it does not
-    // implement NEW_CONNECTION_ID or the production socket routing table.
-    let server_cid = b"server01";
-    let client_cid = b"client01";
+    let mut client_history = AckHistory::<4>::new();
+    let mut server_history = AckHistory::<4>::new();
+    let one = VarInt::new(1).unwrap();
+    // Advertise spare IDs on the original authenticated route. The fixture
+    // retains only the checked identifier across reuse of the receive buffer.
+    let server_reset = [0x51; 16];
+    let server_offer = NewConnectionId::new(one, VarInt::ZERO, b"server01", &server_reset).unwrap();
+    let from_server = exchange_id(
+        (server, client),
+        (old_rx, tx),
+        (&mut input, &mut output),
+        (client.source, 0, ConnectionIdFrame::New(server_offer)),
+        &mut client_history,
+    )
+    .await;
+    assert_eq!(from_server, ConnectionIdFrame::New(server_offer));
+    let ConnectionIdFrame::New(from_server) = from_server else {
+        unreachable!()
+    };
+    let server_id: [u8; 8] = from_server.connection_id().try_into().unwrap();
+    let server_cid = &server_id;
+
+    let client_reset = [0x43; 16];
+    let client_offer = NewConnectionId::new(one, VarInt::ZERO, b"client01", &client_reset).unwrap();
+    let from_client = exchange_id(
+        (client, server),
+        (tx, old_rx),
+        (&mut input, &mut output),
+        (server.source, 0, ConnectionIdFrame::New(client_offer)),
+        &mut server_history,
+    )
+    .await;
+    assert_eq!(from_client, ConnectionIdFrame::New(client_offer));
+    let ConnectionIdFrame::New(from_client) = from_client else {
+        unreachable!()
+    };
+    let client_id: [u8; 8] = from_client.connection_id().try_into().unwrap();
+    let client_cid = &client_id;
     assert_ne!(server.source, server_cid);
     assert_ne!(client.source, client_cid);
     let mut selection = PathSelection::new(old_route);
@@ -105,14 +141,13 @@ pub(super) async fn exchange(
     let max = VarInt::new(4).unwrap();
     let mut stream = ConnectionReceive::new(max, 1);
     stream.register(id, &mut bytes, &mut bitmap, max).unwrap();
-    let mut server_history = AckHistory::<4>::new();
     exchange_stream(
         (client, server),
         (tx, old_rx),
         (&mut input, &mut output),
         (
             server.source,
-            0,
+            1,
             StreamChunk {
                 id,
                 offset: VarInt::ZERO,
@@ -141,7 +176,7 @@ pub(super) async fn exchange(
         client,
         server_cid,
         PathProbe::Challenge(token),
-        1,
+        2,
         &mut output,
     );
     tx.send_to(&output, route.1).await.unwrap();
@@ -159,7 +194,7 @@ pub(super) async fn exchange(
         server,
         client_cid,
         PathProbe::Response(request),
-        0,
+        1,
         &mut output,
     );
     rx.send_to(&output, tx.local_addr().unwrap()).await.unwrap();
@@ -178,11 +213,10 @@ pub(super) async fn exchange(
     let header = ShortHeader::new(client_cid, PacketNumberWidth::One, false, false).unwrap();
     let payload_ptr = input.as_ptr().wrapping_add(header.payload_offset());
     let open = RustlsPacketOpener(&client.application.as_ref().unwrap().remote);
-    let mut history = AckHistory::<4>::new();
     let OwnedShortAdmission::New(packet) = receive_v1_short_owned(
         OwnedBuffer::new(&mut input[..read.len]),
         client_cid,
-        &mut history,
+        &mut client_history,
         false,
         &open,
     )
@@ -238,7 +272,7 @@ pub(super) async fn exchange(
         (&mut input, &mut output),
         (
             server_cid,
-            2,
+            3,
             StreamChunk {
                 id,
                 offset: VarInt::new(2).unwrap(),
@@ -253,6 +287,16 @@ pub(super) async fn exchange(
     assert_eq!(stream.stream(id).unwrap().front(), b"abcd");
     assert!(stream.consume(id, 4));
     assert!(stream.stream(id).unwrap().is_finished());
+    let retired = ConnectionIdFrame::Retire(VarInt::ZERO);
+    let received = exchange_id(
+        (client, server),
+        (tx, rx),
+        (&mut input, &mut output),
+        (server_cid, 4, retired),
+        &mut server_history,
+    )
+    .await;
+    assert_eq!(received, retired);
 }
 
 async fn exchange_stream(
@@ -315,4 +359,60 @@ async fn exchange_stream(
         (chunk.id, chunk.offset, chunk.data, chunk.fin)
     );
     assert_eq!(stream.receive(id, offset, data, fin).unwrap(), data.len());
+}
+
+async fn exchange_id<'a>(
+    (sender, receiver): (&Peer<'_>, &Peer<'_>),
+    (tx, rx): (&impl UdpSocket, &impl UdpSocket),
+    (input, output): (&'a mut [u8], &mut [u8]),
+    (destination, number, frame): (&[u8], u64, ConnectionIdFrame<'_>),
+    history: &mut AckHistory<4>,
+) -> ConnectionIdFrame<'a> {
+    let header = ShortHeader::new(destination, PacketNumberWidth::One, false, false).unwrap();
+    // PADDING also ensures a sufficient header-protection sample for the
+    // shortest RETIRE_CONNECTION_ID frame.
+    frame
+        .encode(&mut output[header.payload_offset()..][..frame.encoded_len() + 2])
+        .unwrap()
+        .fill(0);
+    let len = seal_v1_short_in_place(
+        &header,
+        PacketNumber::new(number).unwrap(),
+        frame.encoded_len() + 2,
+        output,
+        &RustlsPacketSealer(&sender.application.as_ref().unwrap().local),
+    )
+    .unwrap();
+    tx.send_to(&output[..len], rx.local_addr().unwrap())
+        .await
+        .unwrap();
+    let read = rx.recv_from(input).await.unwrap();
+    assert_eq!(
+        (read.peer, read.truncated, read.len),
+        (tx.local_addr().unwrap(), false, len)
+    );
+    let base = input.as_ptr();
+    let ReceivedShortPacket::New(packet) = receive_v1_short(
+        &mut input[..read.len],
+        destination,
+        history,
+        false,
+        &RustlsPacketOpener(&receiver.application.as_ref().unwrap().remote),
+    )
+    .unwrap() else {
+        panic!("expected authenticated connection-ID frame")
+    };
+    assert_eq!(packet.number().get(), number);
+    let (FrameRef::ConnectionId(decoded), padding) = FrameRef::parse(packet.payload()).unwrap()
+    else {
+        panic!("expected connection-ID frame")
+    };
+    assert_eq!(padding, &[0; 2]);
+    if let ConnectionIdFrame::New(id) = decoded {
+        assert!(std::ptr::eq(
+            id.connection_id().as_ptr(),
+            base.wrapping_add(header.payload_offset() + 4)
+        ));
+    }
+    decoded
 }

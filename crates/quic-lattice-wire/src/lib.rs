@@ -21,6 +21,8 @@ mod ack_timing;
 pub use ack_timing::{AckTimingError, decode_ack_timing};
 mod idle_timeout;
 pub use idle_timeout::{IdleTimeoutError, decode_max_idle_timeout};
+mod connection_id_frame;
+pub use connection_id_frame::{ConnectionIdEncodeError, ConnectionIdFrame, NewConnectionId};
 mod path_probe;
 pub use path_probe::{PathProbe, PathProbeEncodeError};
 mod connection_close;
