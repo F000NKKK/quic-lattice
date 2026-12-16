@@ -182,16 +182,24 @@ mod rustls {
         let Some((keys, context)) = initial.context.map_err(OpenClientInitialError::Keys)? else {
             return Ok(None);
         };
-        let packet = initial
-            .packet
+        open_admitted_initial(initial.packet, initial.remaining, keys, context).map(Some)
+    }
+
+    pub(super) fn open_admitted_initial<'a, T>(
+        packet: V1LongPacketMut<'a>,
+        remaining: &'a mut [u8],
+        keys: Keys,
+        context: T,
+    ) -> Result<OpenedClientInitial<'a, T>, OpenClientInitialError> {
+        let packet = packet
             .open(None, &RustlsPacketOpener(&keys.remote))
             .map_err(OpenClientInitialError::Packet)?;
-        Ok(Some(OpenedClientInitial {
+        Ok(OpenedClientInitial {
             packet,
-            remaining: initial.remaining,
+            remaining,
             keys,
             context,
-        }))
+        })
     }
 }
 
@@ -204,7 +212,9 @@ pub use session::{StartInitialTlsError, StartedInitialTls};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod admission;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
-pub use admission::{InitialAdmissionError, InitialHandshakeSlots, PendingInitial};
+pub use admission::{
+    InitialAdmissionError, InitialDatagram, InitialHandshakeSlots, PendingInitial, RoutedInitial,
+};
 mod aliases;
 pub use aliases::{
     InitialPath, OriginalInitialRoute, OriginalInitialRoutes, RegisterInitialRouteError,

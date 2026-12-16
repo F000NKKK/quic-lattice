@@ -1,11 +1,41 @@
 use core::fmt;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use async_lattice::runtime::semaphore::{OwnedPermit, Semaphore, TryAcquireError};
 use quic_lattice_wire::V1PacketRef;
-use tls_lattice::rustls::crypto::CryptoProvider;
+use tls_lattice::rustls::{
+    crypto::CryptoProvider,
+    quic::{Side, v1_initial_keys},
+};
 
-use super::{OpenClientInitialError, OpenedClientInitial, open_first_client_initial};
+use super::{
+    FirstClientInitial, InitialPath, OpenClientInitialError, OpenedClientInitial,
+    OriginalInitialRoute, OriginalInitialRoutes, open_first_client_initial,
+    rustls::open_admitted_initial, split_first_client_initial,
+};
+
+/// Route lookup metadata from one received UDP datagram.
+#[derive(Clone, Copy, Debug)]
+pub struct InitialDatagram {
+    /// Actual datagram destination and source addresses.
+    pub path: InitialPath,
+    /// Monotonic time at which this admission decision is made.
+    pub now: Instant,
+    /// The socket truncated the datagram.
+    pub truncated: bool,
+}
+
+/// The disposition of one structurally valid original Initial.
+pub enum RoutedInitial<'packet, 'routes, R, T> {
+    /// Pending connection; the packet is unopened and consumes no new slot.
+    Existing(FirstClientInitial<'packet, &'routes R>),
+    /// Matching alias expired. No new session was considered.
+    Expired,
+    /// The caller declined new admission. Bytes remain untouched.
+    Refused,
+    /// Verified packet with one pending slot. TLS has not started yet.
+    New(OpenedClientInitial<'packet, PendingInitial<T>>),
+}
 
 /// Listener-wide limit for first-attempt QUIC handshakes, without a packet queue.
 pub struct InitialHandshakeSlots {
@@ -72,6 +102,71 @@ impl InitialHandshakeSlots {
     /// Disables new admissions. Already pending handshakes retain their slots.
     pub fn close(&self) {
         self.slots.close();
+    }
+
+    /// Classifies and opens an original Initial with a single bounded parse.
+    ///
+    /// Existing and expired aliases take precedence over capacity and new
+    /// admission policy. A pending match still needs packet verification by
+    /// its existing connection. The policy sees unauthenticated input only
+    /// on a route miss; this is not post-Retry or established CID dispatch.
+    pub fn try_route_or_open<'packet, 'routes, R, T>(
+        &self,
+        routes: &'routes OriginalInitialRoutes<R>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        provider: &CryptoProvider,
+        admit: impl FnOnce(V1PacketRef<'_>) -> Option<T>,
+    ) -> Result<RoutedInitial<'packet, 'routes, R, T>, InitialAdmissionError> {
+        use InitialAdmissionError as Error;
+
+        enum Projected<R, A> {
+            Existing(R),
+            Expired,
+            Fresh(A),
+        }
+
+        let initial =
+            split_first_client_initial(datagram, metadata.truncated, |header| {
+                match routes.lookup(metadata.path, header.destination_id(), metadata.now) {
+                    OriginalInitialRoute::Pending(route) => Projected::Existing(route),
+                    OriginalInitialRoute::Expired => Projected::Expired,
+                    OriginalInitialRoute::Missing => Projected::Fresh((|| {
+                        let permit = self.slots.try_acquire_owned().map_err(Error::Capacity)?;
+                        let Some(context) = admit(header) else {
+                            return Ok(None);
+                        };
+                        let keys = v1_initial_keys(provider, header.destination_id(), Side::Server)
+                            .map_err(OpenClientInitialError::Keys)
+                            .map_err(Error::Initial)?;
+                        Ok(Some((
+                            keys,
+                            PendingInitial {
+                                context,
+                                _permit: permit,
+                            },
+                        )))
+                    })()),
+                }
+            })
+            .map_err(OpenClientInitialError::Framing)
+            .map_err(Error::Initial)?;
+        match initial.context {
+            Projected::Existing(route) => Ok(RoutedInitial::Existing(FirstClientInitial {
+                packet: initial.packet,
+                remaining: initial.remaining,
+                context: route,
+            })),
+            Projected::Expired => Ok(RoutedInitial::Expired),
+            Projected::Fresh(new) => {
+                let Some((keys, pending)) = new? else {
+                    return Ok(RoutedInitial::Refused);
+                };
+                open_admitted_initial(initial.packet, initial.remaining, keys, pending)
+                    .map(RoutedInitial::New)
+                    .map_err(Error::Initial)
+            }
+        }
     }
 
     /// Opens a first-client Initial only when the listener can reserve a slot.

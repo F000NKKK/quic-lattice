@@ -488,9 +488,11 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
     use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
     use quic_lattice_platform::packet::{RustlsPacketSealer, seal_v1_long};
     use quic_lattice_platform::routing::{
-        ClientInitialError, InitialAdmissionError, InitialHandshakeSlots, OpenClientInitialError,
+        ClientInitialError, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
+        InitialPath, OpenClientInitialError, OriginalInitialRoutes, RoutedInitial,
     };
     use quic_lattice_wire::V1LongPrefix;
+    use std::time::{Duration, Instant};
 
     #[cfg(feature = "tls-rustls-ring")]
     #[allow(deprecated)]
@@ -533,8 +535,62 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
         }),
         Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
     ));
+    let path = InitialPath {
+        local: "127.0.0.1:443".parse().unwrap(),
+        peer: "127.0.0.1:4242".parse().unwrap(),
+    };
+    let other_path = InitialPath {
+        peer: "127.0.0.1:4243".parse().unwrap(),
+        ..path
+    };
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let mut routes = OriginalInitialRoutes::new(1, 1);
+    routes.register(path, dcid, now, deadline, 9).unwrap();
+    let meta = InitialDatagram {
+        path,
+        now,
+        truncated: false,
+    };
+    let no_policy =
+        |_: quic_lattice_wire::V1PacketRef<'_>| -> Option<()> { panic!("no fresh admission") };
+    let original_buffer = next.as_ptr();
+    let routed = slots
+        .try_route_or_open(&routes, &mut next, meta, &provider, no_policy)
+        .unwrap();
+    let RoutedInitial::Existing(routed) = routed else {
+        panic!("pending route bypasses full slots")
+    };
+    assert_eq!(*routed.context, 9);
+    assert_eq!(routed.remaining.as_ptr(), original_buffer.wrapping_add(len));
+    assert!(matches!(
+        slots.try_route_or_open(
+            &routes,
+            &mut next,
+            InitialDatagram {
+                now: deadline,
+                ..meta
+            },
+            &provider,
+            no_policy
+        ),
+        Ok(RoutedInitial::Expired)
+    ));
+    let other = InitialDatagram {
+        path: other_path,
+        ..meta
+    };
+    assert!(matches!(
+        slots.try_route_or_open(&routes, &mut next, other, &provider, no_policy),
+        Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
+    ));
     assert_eq!(next, original);
     assert_eq!(pending.into_context(), 1);
+    assert!(matches!(
+        slots.try_route_or_open(&routes, &mut next, other, &provider, |_| None::<()>),
+        Ok(RoutedInitial::Refused)
+    ));
+    assert_eq!(next, original);
 
     assert!(
         slots

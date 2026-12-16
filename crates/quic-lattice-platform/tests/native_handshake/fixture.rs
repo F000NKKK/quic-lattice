@@ -13,8 +13,8 @@ use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer, seal_v1_long,
 };
 use quic_lattice_platform::routing::{
-    InitialHandshakeSlots, InitialPath, OriginalInitialRoute, OriginalInitialRoutes,
-    PendingInitial, route_existing_v1_long,
+    InitialDatagram, InitialHandshakeSlots, InitialPath, OriginalInitialRoutes, PendingInitial,
+    RoutedInitial, route_existing_v1_long,
 };
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -89,6 +89,7 @@ pub(super) fn peers<'a>(
         handshake: Level::new(RustlsCryptoReceive::handshake(ch, chm).unwrap(), None),
         application: None,
         pending_initial: None,
+        initial_crypto: None,
         initial_slots: None,
         pending_slot: None,
         original_routes: OriginalInitialRoutes::new(1, 1),
@@ -100,7 +101,8 @@ pub(super) fn peers<'a>(
         initial: Level::new(RustlsCryptoReceive::initial(si, sim).unwrap(), None),
         handshake: Level::new(RustlsCryptoReceive::handshake(sh, shm).unwrap(), None),
         application: None,
-        pending_initial: Some((crypto, server, server_params.to_vec())),
+        pending_initial: Some((server, server_params.to_vec())),
+        initial_crypto: Some(crypto),
         initial_slots: Some(InitialHandshakeSlots::new(1)),
         pending_slot: None,
         original_routes: OriginalInitialRoutes::new(1, 1),
@@ -135,7 +137,8 @@ pub(super) struct Peer<'a> {
     initial: Level<'a>,
     handshake: Level<'a>,
     pub(super) application: Option<Keys>,
-    pending_initial: Option<(Arc<crypto::CryptoProvider>, RustlsServer, Vec<u8>)>,
+    pending_initial: Option<(RustlsServer, Vec<u8>)>,
+    initial_crypto: Option<Arc<crypto::CryptoProvider>>,
     initial_slots: Option<InitialHandshakeSlots>,
     pending_slot: Option<PendingInitial<()>>,
     original_routes: OriginalInitialRoutes<()>,
@@ -266,19 +269,31 @@ pub(super) async fn flight(
                     to.tls.is_none(),
                     "server TLS must not start before seeing a Client Initial"
                 );
-                let (crypto, server, params) = to.pending_initial.take().unwrap();
-                let initial = to
+                let (server, params) = to.pending_initial.take().unwrap();
+                let RoutedInitial::New(initial) = to
                     .initial_slots
                     .as_ref()
                     .unwrap()
-                    .try_open(&mut buffer[..meta.len], meta.truncated, &crypto, |header| {
-                        (header.destination_id() == ORIGINAL_DCID
-                            && header.source_id() == CLIENT_CID
-                            && header.initial_token() == Some(&[][..]))
-                        .then_some(())
-                    })
+                    .try_route_or_open(
+                        &to.original_routes,
+                        &mut buffer[..meta.len],
+                        InitialDatagram {
+                            path,
+                            now,
+                            truncated: meta.truncated,
+                        },
+                        to.initial_crypto.as_deref().unwrap(),
+                        |header| {
+                            (header.destination_id() == ORIGINAL_DCID
+                                && header.source_id() == CLIENT_CID
+                                && header.initial_token() == Some(&[][..]))
+                            .then_some(())
+                        },
+                    )
                     .unwrap()
-                    .expect("policy admits the fixture client");
+                else {
+                    panic!("policy admits the fixture client");
+                };
                 let started = initial
                     .start_tls(&server, params, &mut receiving.receive)
                     .unwrap();
@@ -293,11 +308,25 @@ pub(super) async fn flight(
                 (packet, tail, Some(started.delivered))
             } else {
                 let (packet, remaining) = if original_route {
-                    let routed = to
-                        .original_routes
-                        .route(path, now, &mut buffer[..meta.len], meta.truncated)
-                        .unwrap();
-                    assert_eq!(routed.context, OriginalInitialRoute::Pending(&()));
+                    let RoutedInitial::Existing(routed) = to
+                        .initial_slots
+                        .as_ref()
+                        .unwrap()
+                        .try_route_or_open(
+                            &to.original_routes,
+                            &mut buffer[..meta.len],
+                            InitialDatagram {
+                                path,
+                                now,
+                                truncated: meta.truncated,
+                            },
+                            to.initial_crypto.as_deref().unwrap(),
+                            |_| -> Option<()> { panic!("continuation needs no new admission") },
+                        )
+                        .unwrap()
+                    else {
+                        panic!("original continuation must use the pending alias");
+                    };
                     (routed.packet, routed.remaining)
                 } else {
                     let routed =
