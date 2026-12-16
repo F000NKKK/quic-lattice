@@ -67,17 +67,16 @@ impl PendingLongTlsQueue {
         })
     }
 
-    /// Select retained bytes for a loss receipt from this route and flight.
+    /// Select a submitted range from this route and flight only if some of its
+    /// bytes are still unacknowledged, including ACKs to earlier retransmissions.
     pub fn retry_batch(
         &self,
         space: PacketNumberSpace,
         lost: SentCryptoLong,
     ) -> Option<&PendingLongTlsOutput> {
-        self.batches.iter().find(|batch| {
-            batch.space == space
-                && !batch.is_reclaimable()
-                && batch.submitted().range(lost.offset, lost.len).is_some()
-        })
+        self.batches
+            .iter()
+            .find(|batch| batch.space == space && batch.needs_retry(lost))
     }
 
     /// Account for an authenticated ACK callback from the same route.
@@ -146,21 +145,10 @@ impl PendingLongTlsOutput {
     /// Coverage is by bytes, not packet numbers: ACKs can arrive out of
     /// order, and ACKing overlapping retries must not count bytes twice.
     pub fn record_ack(&mut self, space: PacketNumberSpace, receipt: SentCryptoLong) -> bool {
-        if space != self.space || receipt.len == 0 {
+        if space != self.space {
             return false;
         }
-        let Some(start) = receipt
-            .offset
-            .get()
-            .checked_sub(self.offset.get())
-            .and_then(|offset| usize::try_from(offset).ok())
-        else {
-            return false;
-        };
-        let Some(end) = start
-            .checked_add(receipt.len)
-            .filter(|end| *end <= self.sent)
-        else {
+        let Some((start, end)) = self.submitted_bounds(receipt) else {
             return false;
         };
         if self.acked == self.bytes.len() || (start == 0 && end == self.bytes.len()) {
@@ -171,20 +159,10 @@ impl PendingLongTlsOutput {
         if self.ack_bitmap.is_empty() {
             self.ack_bitmap = vec![0; self.bytes.len().div_ceil(8)].into_boxed_slice();
         }
-        let last = end - 1;
-        let first_byte = start / 8;
-        let last_byte = last / 8;
-        for (index, bits) in self.ack_bitmap[first_byte..=last_byte]
+        for (bits, mask) in self.ack_bitmap[bitmap_range(start, end)]
             .iter_mut()
-            .enumerate()
+            .zip(ack_masks(start, end))
         {
-            let mut mask = u8::MAX;
-            if index == 0 {
-                mask <<= start % 8;
-            }
-            if first_byte + index == last_byte {
-                mask &= u8::MAX >> (7 - last % 8);
-            }
             self.acked += (mask & !*bits).count_ones() as usize;
             *bits |= mask;
         }
@@ -192,6 +170,30 @@ impl PendingLongTlsOutput {
             self.ack_bitmap = Box::default();
         }
         true
+    }
+
+    fn submitted_bounds(&self, receipt: SentCryptoLong) -> Option<(usize, usize)> {
+        if receipt.len == 0 {
+            return None;
+        }
+        let start = receipt.offset.get().checked_sub(self.offset.get())?;
+        let start = usize::try_from(start).ok()?;
+        let end = start.checked_add(receipt.len)?;
+        (end <= self.sent).then_some((start, end))
+    }
+
+    fn needs_retry(&self, receipt: SentCryptoLong) -> bool {
+        if self.acked == self.bytes.len() {
+            return false;
+        }
+        let Some((start, end)) = self.submitted_bounds(receipt) else {
+            return false;
+        };
+        self.ack_bitmap.is_empty()
+            || self.ack_bitmap[bitmap_range(start, end)]
+                .iter()
+                .zip(ack_masks(start, end))
+                .any(|(&bits, mask)| bits & mask != mask)
     }
 
     /// The driver may release this batch after all bytes were acknowledged
@@ -305,10 +307,8 @@ impl PendingLongTlsOutput {
         if deadline.space != self.space || self.acked == self.bytes.len() {
             return Ok(None);
         }
-        let submitted = self.submitted();
-        let Some(range) = flight.due_probe_range(deadline, now, |range| {
-            submitted.range(range.offset, range.len).is_some()
-        }) else {
+        let Some(range) = flight.due_probe_range(deadline, now, |range| self.needs_retry(range))
+        else {
             return Ok(None);
         };
         let packet = self.seal_retry(prefix, range, (flight, numbers, path), now, output)?;
@@ -325,6 +325,24 @@ impl PendingLongTlsOutput {
     pub fn take_key_change(&mut self) -> Option<KeyChange> {
         self.key_change.take()
     }
+}
+
+fn bitmap_range(start: usize, end: usize) -> core::ops::RangeInclusive<usize> {
+    start / 8..=(end - 1) / 8
+}
+
+fn ack_masks(start: usize, end: usize) -> impl Iterator<Item = u8> {
+    let last = end - 1;
+    bitmap_range(start, end).map(move |byte| {
+        let mut mask = u8::MAX;
+        if byte == start / 8 {
+            mask <<= start % 8;
+        }
+        if byte == last / 8 {
+            mask &= u8::MAX >> (7 - last % 8);
+        }
+        mask
+    })
 }
 
 /// A protected draft that advances the first-transmission cursor on commit.
@@ -459,6 +477,127 @@ impl LongTlsDrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_skips_an_original_packet_when_its_retry_already_confirmed_all_its_bytes() {
+        use quic_lattice_model::{AckRange, PacketNumber, RttEstimator};
+        use quic_lattice_wire::V1PacketKind;
+
+        struct TestSealer;
+        impl LongPacketSealing for TestSealer {
+            type Error = std::io::Error;
+            fn sample_len(&self) -> usize {
+                16
+            }
+            fn tag_len(&self) -> usize {
+                16
+            }
+            fn seal_payload(
+                &self,
+                _: PacketNumber,
+                _: &[u8],
+                _: &mut [u8],
+                tag: &mut [u8],
+            ) -> std::io::Result<()> {
+                tag.fill(0x10);
+                Ok(())
+            }
+            fn protect_header(&self, _: &[u8], _: &mut u8, _: &mut [u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let space = PacketNumberSpace::Initial;
+        let mut drain = LongTlsDrain::new();
+        let limit = NonZeroUsize::new(11).unwrap();
+        let mut queue = PendingLongTlsQueue::new(NonZeroUsize::MIN, limit);
+        queue
+            .stage(|budget| {
+                drain.take(budget, |out| {
+                    out.extend_from_slice(b"hello world");
+                    None
+                })
+            })
+            .unwrap();
+        let mut flight = CryptoSendFlight::initial(4, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut path = PathAmplification::unvalidated();
+        path.validate_address();
+        let mut output = [0; 1200];
+        let prefix =
+            V1LongPrefix::new(V1PacketKind::Initial, b"initial0", b"sender00", &[]).unwrap();
+        let header = (&prefix, PacketNumberWidth::Two);
+        let mut first_sends = [5, 6]
+            .map(|count| {
+                queue
+                    .next_batch(space)
+                    .unwrap()
+                    .seal_next(
+                        header,
+                        NonZeroUsize::new(count).unwrap(),
+                        (&mut flight, &mut numbers, &mut path),
+                        Duration::ZERO,
+                        (&mut output, &TestSealer),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .commit()
+            })
+            .into_iter();
+        let first = first_sends.next().unwrap();
+        let second = first_sends.next().unwrap();
+        let duplicate = queue
+            .retry_batch(space, first)
+            .unwrap()
+            .seal_retry(
+                header,
+                first,
+                (&mut flight, &mut numbers, &mut path),
+                Duration::ZERO,
+                (&mut output, &TestSealer),
+            )
+            .unwrap()
+            .commit();
+        assert_ne!(first.number, duplicate.number);
+
+        flight
+            .apply_ack(
+                [AckRange {
+                    smallest: duplicate.number.get(),
+                    largest: duplicate.number.get(),
+                }]
+                .into_iter(),
+                |confirmed| assert!(queue.record_ack(space, confirmed)),
+            )
+            .unwrap();
+        assert!(queue.retry_batch(space, first).is_none());
+        let next_batch = queue.retry_batch(space, second).unwrap();
+
+        let tick = Duration::from_millis(8);
+        let timers = RecoveryTimers {
+            initial: flight.space_timers(None),
+            ..RecoveryTimers::default()
+        };
+        let mut recovery = PathRecovery::new(RttEstimator::new(tick), tick);
+        let phase = ProbePhase::Handshake;
+        let due = recovery
+            .next_deadline(timers, Duration::ZERO, phase)
+            .unwrap();
+        // Both originals are still outstanding in the packet journal.
+        assert_eq!(flight.due_probe_range(due, due.at, |_| true), Some(first));
+        let probe = next_batch
+            .seal_due_probe(
+                header,
+                (&mut flight, &mut numbers, &mut path),
+                (&mut recovery, timers, phase, due.at),
+                (&mut output, &TestSealer),
+            )
+            .unwrap()
+            .unwrap()
+            .commit();
+        assert_eq!((probe.offset, probe.len), (second.offset, second.len));
+        assert!(probe.number.get() > duplicate.number.get());
+    }
 
     #[test]
     fn bounded_queue_holds_submitted_bytes_until_ack_and_reuses_the_slot() {

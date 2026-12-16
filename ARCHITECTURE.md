@@ -87,7 +87,9 @@ the timer, journal and allowance untouched; a protected number is not reused.
 
 The route feeds authenticated ACK callbacks into its batch. Only distinct
 submitted bytes count toward release, including out-of-order ACKs and
-overlapping retries. The batch also retains any untaken key change.
+overlapping retries. The batch also retains any untaken key change. A fully
+acknowledged range is skipped by loss retry selection and probes even when
+an older packet carrying those bytes remains outstanding.
 Partial ACKs use a lazy bitmap bounded by one bit per retained byte, rounded up to a whole byte.
 
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
