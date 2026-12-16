@@ -42,6 +42,13 @@ whole frame sequence and giving connection close priority. It scans the
 validated suffix again only when a response is present, leaving the packet
 owner intact. The driver applies the resulting proof to its path state.
 
+The conservative outbound selector keeps one active path and at most one
+staged replacement. Address-only proof lifts the candidate's amplification
+limit for a full-sized probe without moving application traffic. A matching
+minimum-MTU proof promotes the candidate and yields the old path handle.
+The driver owns preconditions for staging, fresh connection IDs, and route
+retention/recovery state.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

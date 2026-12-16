@@ -39,6 +39,8 @@ mod path_validation;
 pub use path_validation::{
     PathChallengeError, PathChallengeReservation, PathChallenges, PathProof,
 };
+mod path_selection;
+pub use path_selection::{PathSelection, PathSwitch};
 mod path_recovery;
 pub use path_recovery::{AckEvent, AckRecovery, PathRecovery};
 mod recovery_timer;

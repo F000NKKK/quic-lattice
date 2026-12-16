@@ -254,7 +254,7 @@ fn refreshed_idle_deadline_discards_later_authenticated_stream_over_native_udp()
 }
 
 #[test]
-fn echoes_a_padded_path_challenge_in_authenticated_udp_storage() {
+fn switches_test_udp_route_after_a_padded_authenticated_path_probe() {
     native_handshake(Scenario::Path);
 }
 
@@ -325,7 +325,15 @@ fn native_handshake(scenario: Scenario) {
                         break;
                     }
                     if matches!(scenario, Scenario::Path) {
-                        path::exchange(&client, &server, &client_socket, &server_socket).await;
+                        let candidate = UdpBind::bind(&provider, local).await.unwrap();
+                        path::exchange(
+                            &client,
+                            &server,
+                            &client_socket,
+                            &server_socket,
+                            &candidate,
+                        )
+                        .await;
                         break;
                     }
                     let client_credit =
