@@ -18,6 +18,7 @@ pub use initial::{
 };
 pub use initial::{
     InitialPath, OriginalInitialRoute, OriginalInitialRoutes, RegisterInitialRouteError,
+    TakeInitialRouteError,
 };
 
 pub use crate::packet::short::{

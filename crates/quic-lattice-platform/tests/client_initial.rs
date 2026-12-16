@@ -144,7 +144,7 @@ fn original_ids_are_scoped_to_both_addresses_and_borrow_the_datagram() {
 fn original_route_errors_and_generation_safe_expiration_are_distinct() {
     use quic_lattice_platform::routing::{
         InitialPath, OriginalInitialRoute, OriginalInitialRoutes,
-        RegisterInitialRouteError as Error,
+        RegisterInitialRouteError as Error, TakeInitialRouteError as Take,
     };
     use std::time::{Duration, Instant};
 
@@ -190,6 +190,14 @@ fn original_route_errors_and_generation_safe_expiration_are_distinct() {
 
     assert_eq!(routes.lookup(a, id, first), OriginalInitialRoute::Expired);
     assert_eq!(
+        routes.take_pending(a, id, first, |_| panic!("expired route cannot be promoted")),
+        Err(Take::Expired)
+    );
+    assert_eq!(
+        routes.take_pending(c, id, first, |_| true),
+        Err(Take::Missing)
+    );
+    assert_eq!(
         routes.lookup(b, id, first),
         OriginalInitialRoute::Pending(&2)
     );
@@ -197,7 +205,14 @@ fn original_route_errors_and_generation_safe_expiration_are_distinct() {
     assert_eq!(routes.lookup(a, id, first), OriginalInitialRoute::Missing);
     routes.register(a, id, first, second, 3).unwrap();
     assert!(!routes.retire(a, id, &1));
-    assert!(routes.retire(a, id, &3));
+    assert_eq!(
+        routes.take_pending(a, id, first, |owner| *owner == 1),
+        Err(Take::StaleOwner)
+    );
+    assert_eq!(
+        routes.take_pending(a, id, first, |owner| *owner == 3),
+        Ok(3)
+    );
     assert!(!routes.retire(a, id, &3));
     assert_eq!(routes.evict_expired(second), 1);
     assert_eq!(routes.evict_expired(second), 0);

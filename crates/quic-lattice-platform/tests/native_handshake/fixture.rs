@@ -28,6 +28,7 @@ use transport_lattice::platform::UdpSocket;
 const ORIGINAL_DCID: &[u8] = b"initial0";
 const CLIENT_CID: &[u8] = b"client00";
 const SERVER_CID: &[u8] = b"server00";
+const FIXTURE_GENERATION: u8 = 1;
 
 pub(super) struct Scratch {
     bytes: [[[u8; 4096]; 2]; 2],
@@ -91,7 +92,6 @@ pub(super) fn peers<'a>(
         pending_initial: None,
         initial_crypto: None,
         initial_slots: None,
-        pending_slot: None,
         original_routes: OriginalInitialRoutes::new(1, 1),
     };
     let server = Peer {
@@ -104,7 +104,6 @@ pub(super) fn peers<'a>(
         pending_initial: Some((server, server_params.to_vec())),
         initial_crypto: Some(crypto),
         initial_slots: Some(InitialHandshakeSlots::new(1)),
-        pending_slot: None,
         original_routes: OriginalInitialRoutes::new(1, 1),
     };
     (client, server)
@@ -140,8 +139,7 @@ pub(super) struct Peer<'a> {
     pending_initial: Option<(RustlsServer, Vec<u8>)>,
     initial_crypto: Option<Arc<crypto::CryptoProvider>>,
     initial_slots: Option<InitialHandshakeSlots>,
-    pending_slot: Option<PendingInitial<()>>,
-    original_routes: OriginalInitialRoutes<()>,
+    original_routes: OriginalInitialRoutes<PendingInitial<u8>>,
 }
 
 impl Peer<'_> {
@@ -287,7 +285,7 @@ pub(super) async fn flight(
                             (header.destination_id() == ORIGINAL_DCID
                                 && header.source_id() == CLIENT_CID
                                 && header.initial_token() == Some(&[][..]))
-                            .then_some(())
+                            .then_some(FIXTURE_GENERATION)
                         },
                     )
                     .unwrap()
@@ -298,11 +296,16 @@ pub(super) async fn flight(
                     .start_tls(&server, params, &mut receiving.receive)
                     .unwrap();
                 let (packet, tail, keys, pending) = started.initial.into_parts();
-                to.pending_slot = Some(pending);
                 to.tls = Some(started.tls);
                 assert_eq!(receiving.history.record(packet.number()), AckAdmission::New);
                 to.original_routes
-                    .register(path, ORIGINAL_DCID, now, now + Duration::from_secs(3), ())
+                    .register(
+                        path,
+                        ORIGINAL_DCID,
+                        now,
+                        now + Duration::from_secs(3),
+                        pending,
+                    )
                     .unwrap();
                 receiving.keys = Some(keys);
                 (packet, tail, Some(started.delivered))
@@ -321,7 +324,7 @@ pub(super) async fn flight(
                                 truncated: meta.truncated,
                             },
                             to.initial_crypto.as_deref().unwrap(),
-                            |_| -> Option<()> { panic!("continuation needs no new admission") },
+                            |_| -> Option<u8> { panic!("continuation needs no new admission") },
                         )
                         .unwrap()
                     else {
@@ -360,15 +363,25 @@ pub(super) async fn flight(
                 // server Initial source ID for later handshake packets.
                 to.destination = from.source;
             }
+            let was_handshaking = to.tls.as_ref().unwrap().is_handshaking();
             let delivered = delivered.unwrap_or_else(|| {
                 receiving
                     .receive
                     .feed(&packet, to.tls.as_mut().unwrap())
                     .unwrap()
             });
-            if !to.tls.as_ref().unwrap().is_handshaking() {
-                to.pending_slot = None;
-                to.original_routes.retire(path, ORIGINAL_DCID, &());
+            if was_handshaking
+                && !to.tls.as_ref().unwrap().is_handshaking()
+                && to.source == SERVER_CID
+                && kind == V1PacketKind::Handshake
+            {
+                let pending = to
+                    .original_routes
+                    .take_pending(path, ORIGINAL_DCID, Instant::now(), |owner| {
+                        *owner.context() == FIXTURE_GENERATION
+                    })
+                    .unwrap();
+                assert_eq!(pending.into_context(), FIXTURE_GENERATION);
             }
             if !reordered {
                 assert_eq!(delivered, data.len());

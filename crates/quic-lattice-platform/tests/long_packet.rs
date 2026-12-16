@@ -585,7 +585,32 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
         Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
     ));
     assert_eq!(next, original);
+    let mut owners = OriginalInitialRoutes::new(1, 1);
+    owners.register(path, dcid, now, deadline, pending).unwrap();
+    let pending = owners
+        .take_pending(path, dcid, now, |owner| *owner.context() == 1)
+        .unwrap();
+    assert!(
+        matches!(
+            slots.try_route_or_open(&owners, &mut next, other, &provider, no_policy),
+            Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
+        ),
+        "transfer keeps the slot until the receiving owner consumes it"
+    );
     assert_eq!(pending.into_context(), 1);
+    let expired = slots
+        .try_open(&mut next, false, &provider, |_| Some(2))
+        .unwrap()
+        .unwrap()
+        .into_parts()
+        .3;
+    owners.register(path, dcid, now, deadline, expired).unwrap();
+    assert!(matches!(
+        owners.take_pending(path, dcid, deadline, |_| true),
+        Err(quic_lattice_platform::routing::TakeInitialRouteError::Expired)
+    ));
+    assert_eq!(owners.evict_expired(deadline), 1);
+    next = original;
     assert!(matches!(
         slots.try_route_or_open(&routes, &mut next, other, &provider, |_| None::<()>),
         Ok(RoutedInitial::Refused)

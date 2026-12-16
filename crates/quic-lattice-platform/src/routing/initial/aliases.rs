@@ -61,6 +61,29 @@ impl std::error::Error for RegisterInitialRouteError {
     }
 }
 
+/// Refusal to transfer ownership of a pending original Initial route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeInitialRouteError {
+    /// This path and destination ID are no longer registered.
+    Missing,
+    /// The route exists but cannot be promoted after its deadline.
+    Expired,
+    /// The caller's generation check did not match the current owner.
+    StaleOwner,
+}
+
+impl fmt::Display for TakeInitialRouteError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Missing => "original Initial route not found on this path",
+            Self::Expired => "original Initial route expired before promotion",
+            Self::StaleOwner => "original Initial route belongs to a different owner",
+        })
+    }
+}
+
+impl std::error::Error for TakeInitialRouteError {}
+
 /// A temporary lookup result, before packet verification.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OriginalInitialRoute<T> {
@@ -197,22 +220,56 @@ impl<T> OriginalInitialRoutes<T> {
     where
         T: PartialEq,
     {
-        let Some(aliases) = self.paths.get_mut(&path) else {
-            return false;
-        };
-        let Some(index) = aliases
+        self.remove_matching(path, id, |entry| {
+            (&entry.route == expected)
+                .then_some(())
+                .ok_or(TakeInitialRouteError::StaleOwner)
+        })
+        .is_ok()
+    }
+
+    /// Transfers a live alias to its already verified owner without cloning
+    /// its state or releasing its handshake permit early. The predicate must
+    /// check the current generation, not merely a reusable connection ID.
+    /// A refusal leaves the alias and its timeout accounting unchanged.
+    pub fn take_pending(
+        &mut self,
+        path: InitialPath,
+        id: &[u8],
+        now: Instant,
+        is_current: impl FnOnce(&T) -> bool,
+    ) -> Result<T, TakeInitialRouteError> {
+        self.remove_matching(path, id, |entry| {
+            if now >= entry.deadline {
+                return Err(TakeInitialRouteError::Expired);
+            }
+            is_current(&entry.route)
+                .then_some(())
+                .ok_or(TakeInitialRouteError::StaleOwner)
+        })
+    }
+
+    fn remove_matching(
+        &mut self,
+        path: InitialPath,
+        id: &[u8],
+        check: impl FnOnce(&Alias<T>) -> Result<(), TakeInitialRouteError>,
+    ) -> Result<T, TakeInitialRouteError> {
+        let aliases = self
+            .paths
+            .get_mut(&path)
+            .ok_or(TakeInitialRouteError::Missing)?;
+        let index = aliases
             .iter()
-            .position(|entry| entry.matches(id) && &entry.route == expected)
-        else {
-            return false;
-        };
-        let retired = aliases.swap_remove(index);
+            .position(|entry| entry.matches(id))
+            .ok_or(TakeInitialRouteError::Missing)?;
+        check(&aliases[index])?;
+        let removed = aliases.swap_remove(index);
         if aliases.is_empty() {
             self.paths.remove(&path);
         }
         self.count -= 1;
-        drop(retired);
-        true
+        Ok(removed.route)
     }
 
     /// Drops expired aliases and returns the number removed, up to the
