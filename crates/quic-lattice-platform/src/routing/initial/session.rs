@@ -15,7 +15,10 @@ use super::{OpenedClientInitial, PendingInitial};
 
 mod tls_output;
 use tls_output::LongTlsDrain;
-pub use tls_output::{PendingLongTlsOutput, PendingLongTlsOutputError, PendingLongTlsSend};
+pub use tls_output::{
+    LongTlsQueueProgress, PendingLongTlsOutput, PendingLongTlsOutputError, PendingLongTlsQueue,
+    PendingLongTlsSend,
+};
 
 /// Failure starting server TLS after Initial tag verification.
 #[derive(Debug)]
@@ -245,6 +248,18 @@ impl<S: ReceiveWindowStorage, T> BufferedPendingInitialTls<S, T> {
             self.failed = true;
         }
         result
+    }
+
+    /// Drain into the bounded output queue belonging to this route generation.
+    /// A full queue leaves TLS and its offset untouched.
+    pub fn stage_long_tls_output(
+        &mut self,
+        queue: &mut PendingLongTlsQueue,
+    ) -> Result<LongTlsQueueProgress, PendingLongTlsOutputError> {
+        if self.failed {
+            return Err(PendingLongTlsOutputError::Failed);
+        }
+        queue.stage(|budget| self.drain_long_tls_output(budget))
     }
 
     /// Verifies and feeds one already-routed Initial in the original UDP

@@ -11,6 +11,92 @@ use crate::packet::{
     TrackedCryptoLongError,
 };
 
+/// Result of polling one route's bounded retained TLS output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LongTlsQueueProgress {
+    /// One batch (possibly a key change without payload) was retained.
+    Queued,
+    /// TLS produced nothing at the current level.
+    Idle,
+    /// No slot was available. TLS was not polled.
+    Backpressured,
+}
+
+/// Driver-owned Initial and Handshake TLS output for exactly one route.
+///
+/// At most `slots` batches of up to `bytes_per_batch` TLS bytes can be retained.
+/// Keep one queue per route generation; dispatch timers, UDP sends and flight
+/// history remain the driver's responsibility. Drop the queue on retirement.
+pub struct PendingLongTlsQueue {
+    slots: NonZeroUsize,
+    bytes_per_batch: NonZeroUsize,
+    batches: Vec<PendingLongTlsOutput>,
+}
+
+impl PendingLongTlsQueue {
+    /// Choose independent limits for batch count and each batch's TLS bytes.
+    pub const fn new(slots: NonZeroUsize, bytes_per_batch: NonZeroUsize) -> Self {
+        Self {
+            slots,
+            bytes_per_batch,
+            batches: Vec::new(),
+        }
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        drain: impl FnOnce(usize) -> Result<Option<PendingLongTlsOutput>, PendingLongTlsOutputError>,
+    ) -> Result<LongTlsQueueProgress, PendingLongTlsOutputError> {
+        self.reclaim();
+        if self.batches.len() == self.slots.get() {
+            return Ok(LongTlsQueueProgress::Backpressured);
+        }
+        let Some(batch) = drain(self.bytes_per_batch.get())? else {
+            return Ok(LongTlsQueueProgress::Idle);
+        };
+        self.batches.push(batch);
+        Ok(LongTlsQueueProgress::Queued)
+    }
+
+    /// The oldest batch at this level with unsent bytes or an untaken key change.
+    /// A batch awaiting its ACK does not block first sends in the next batch.
+    pub fn next_batch(&mut self, space: PacketNumberSpace) -> Option<&mut PendingLongTlsOutput> {
+        self.batches.iter_mut().find(|batch| {
+            batch.space == space && (batch.unsent_len() != 0 || batch.key_change.is_some())
+        })
+    }
+
+    /// Select retained bytes for a loss receipt from this route and flight.
+    pub fn retry_batch(
+        &self,
+        space: PacketNumberSpace,
+        lost: SentCryptoLong,
+    ) -> Option<&PendingLongTlsOutput> {
+        self.batches.iter().find(|batch| {
+            batch.space == space
+                && !batch.is_reclaimable()
+                && batch.submitted().range(lost.offset, lost.len).is_some()
+        })
+    }
+
+    /// Account for an authenticated ACK callback from the same route.
+    /// Released slots can admit new output; retirement is independent per batch.
+    pub fn record_ack(&mut self, space: PacketNumberSpace, receipt: SentCryptoLong) -> bool {
+        let recorded = self
+            .batches
+            .iter_mut()
+            .any(|batch| batch.record_ack(space, receipt));
+        if recorded {
+            self.reclaim();
+        }
+        recorded
+    }
+
+    fn reclaim(&mut self) {
+        self.batches.retain(|batch| !batch.is_reclaimable());
+    }
+}
+
 /// Outbound bytes drained from one TLS level, before a possible key change.
 /// The socket owner can keep this allocation for loss recovery without
 /// borrowing the TLS connection or copying its plaintext into another buffer.
@@ -171,8 +257,7 @@ impl PendingLongTlsOutput {
         sent_at: Duration,
         output: (&'packet mut [u8], &P),
     ) -> Result<RecoverableCryptoLong<'packet, 'state>, TrackedCryptoLongError<P::Error>> {
-        let submitted = RetainedCrypto::new(self.space, self.offset, &self.bytes[..self.sent])
-            .expect("checked while draining TLS output");
+        let submitted = self.submitted();
         flight.seal_retained(
             prefix,
             width,
@@ -181,6 +266,11 @@ impl PendingLongTlsOutput {
             sent_at,
             output,
         )
+    }
+
+    fn submitted(&self) -> RetainedCrypto<'_> {
+        RetainedCrypto::new(self.space, self.offset, &self.bytes[..self.sent])
+            .expect("checked while draining TLS output")
     }
 
     /// Take the keys for future output without changing this batch's level.
@@ -301,6 +391,104 @@ impl LongTlsDrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_queue_holds_submitted_bytes_until_ack_and_reuses_the_slot() {
+        let mut drain = LongTlsDrain::new();
+        let mut queue = PendingLongTlsQueue::new(NonZeroUsize::MIN, NonZeroUsize::new(2).unwrap());
+        let initial = PacketNumberSpace::Initial;
+        assert_eq!(
+            queue
+                .stage(|budget| drain.take(budget, |out| {
+                    out.extend_from_slice(b"ab");
+                    None
+                }))
+                .unwrap(),
+            LongTlsQueueProgress::Queued
+        );
+
+        queue.next_batch(initial).unwrap().sent = 2;
+        assert!(queue.next_batch(initial).is_none());
+        assert_eq!(
+            queue
+                .stage(|_| panic!("full queue must not poll TLS"))
+                .unwrap(),
+            LongTlsQueueProgress::Backpressured
+        );
+        let receipt = SentCryptoLong {
+            number: quic_lattice_model::PacketNumber::new(0).unwrap(),
+            offset: VarInt::ZERO,
+            len: 2,
+        };
+        assert_eq!(
+            queue.retry_batch(initial, receipt).unwrap().as_bytes(),
+            b"ab"
+        );
+        assert!(!queue.record_ack(PacketNumberSpace::Handshake, receipt));
+        assert!(queue.record_ack(initial, receipt));
+        assert!(queue.retry_batch(initial, receipt).is_none());
+        assert_eq!(
+            queue.stage(|budget| drain.take(budget, |_| None)).unwrap(),
+            LongTlsQueueProgress::Idle
+        );
+        assert_eq!(
+            queue
+                .stage(|budget| drain.take(budget, |out| {
+                    out.extend_from_slice(b"cd");
+                    None
+                }))
+                .unwrap(),
+            LongTlsQueueProgress::Queued
+        );
+        assert_eq!(queue.next_batch(initial).unwrap().offset().get(), 2);
+    }
+
+    #[test]
+    fn later_batch_can_send_and_retire_while_earlier_bytes_still_need_retry() {
+        let mut drain = LongTlsDrain::new();
+        let limit = NonZeroUsize::new(2).unwrap();
+        let mut queue = PendingLongTlsQueue::new(limit, limit);
+        for bytes in [b"ab", b"cd"] {
+            assert_eq!(
+                queue
+                    .stage(|budget| drain.take(budget, |out| {
+                        out.extend_from_slice(bytes);
+                        None
+                    }))
+                    .unwrap(),
+                LongTlsQueueProgress::Queued
+            );
+        }
+        let space = PacketNumberSpace::Initial;
+        for offset in [0, 2] {
+            let next = queue.next_batch(space).unwrap();
+            assert_eq!(next.offset().get(), offset);
+            next.sent = 2;
+        }
+        let receipt = |offset, len| SentCryptoLong {
+            number: quic_lattice_model::PacketNumber::new(offset).unwrap(),
+            offset: VarInt::new(offset).unwrap(),
+            len,
+        };
+        assert!(!queue.record_ack(space, receipt(1, 2)));
+        assert!(queue.retry_batch(space, receipt(1, 2)).is_none());
+        assert!(queue.record_ack(space, receipt(2, 2)));
+        assert!(queue.retry_batch(space, receipt(2, 2)).is_none());
+        assert_eq!(
+            queue.retry_batch(space, receipt(0, 2)).unwrap().as_bytes(),
+            b"ab"
+        );
+        assert_eq!(
+            queue
+                .stage(|budget| drain.take(budget, |out| {
+                    out.extend_from_slice(b"ef");
+                    None
+                }))
+                .unwrap(),
+            LongTlsQueueProgress::Queued
+        );
+        assert_eq!(queue.next_batch(space).unwrap().offset().get(), 4);
+    }
 
     #[test]
     fn idle_drain_does_not_move_offset_or_report_output() {

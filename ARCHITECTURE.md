@@ -74,6 +74,11 @@ its original bytes until their ACKs or retirement. Its retry entry only
 borrows the already submitted prefix and uses the loss receipt to select
 the original range. It never advances the first-transmission cursor.
 
+The endpoint driver can hold one bounded output queue per route generation.
+A full queue leaves TLS untouched, and an acknowledged batch frees its
+slot only after the driver has taken the key transition. A queue does not
+choose retransmission deadlines or send datagrams.
+
 The route feeds authenticated ACK callbacks into its batch. Only distinct
 submitted bytes count toward release, including out-of-order ACKs and
 overlapping retries. The batch also retains any untaken key change.

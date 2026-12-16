@@ -1106,30 +1106,35 @@ pub(super) async fn pending_initial_roundtrip(
         Err(PoolError::Exhausted)
     ));
     if case == PendingRouteCase::Complete {
-        let (mut initial_flight, mut handshake_flight, server_handshake) = {
-            use quic_lattice_model::PacketNumberSpace;
+        use quic_lattice_model::PacketNumberSpace;
+        use quic_lattice_platform::routing::{LongTlsQueueProgress, PendingLongTlsQueue};
+        use std::num::NonZeroUsize;
+
+        let mut output =
+            PendingLongTlsQueue::new(NonZeroUsize::MIN, NonZeroUsize::new(4096).unwrap());
+        let server_handshake = {
             let OriginalInitialRoute::Pending(pending) =
                 routes.lookup_mut(path, ORIGINAL_DCID, now)
             else {
                 panic!("one caller-owned session");
             };
             let state = pending.context_mut();
-            let mut initial = state.drain_long_tls_output(4096).unwrap().unwrap();
-            assert_eq!(initial.space(), PacketNumberSpace::Initial);
+            assert_eq!(
+                state.stage_long_tls_output(&mut output).unwrap(),
+                LongTlsQueueProgress::Queued
+            );
+            assert_eq!(
+                state.stage_long_tls_output(&mut output).unwrap(),
+                LongTlsQueueProgress::Backpressured
+            );
+            assert!(output.next_batch(PacketNumberSpace::Handshake).is_none());
+            let initial = output.next_batch(PacketNumberSpace::Initial).unwrap();
             assert_eq!(initial.offset(), VarInt::ZERO);
             let Some(KeyChange::Handshake { keys }) = initial.take_key_change() else {
                 panic!("server Initial flight provides Handshake keys");
             };
-            let mut handshake = state.drain_long_tls_output(4096).unwrap().unwrap();
-            assert_eq!(handshake.space(), PacketNumberSpace::Handshake);
-            assert_eq!(handshake.offset(), VarInt::ZERO);
-            assert!(matches!(
-                handshake.take_key_change(),
-                Some(KeyChange::OneRtt { .. })
-            ));
-            assert!(state.drain_long_tls_output(0).unwrap().is_none());
             assert!(state.tls().unwrap().is_handshaking());
-            (initial, handshake, keys)
+            keys
         };
         let tls = client.tls.as_mut().unwrap();
         let server_initial = v1_initial_keys(provider, ORIGINAL_DCID, Side::Server).unwrap();
@@ -1247,11 +1252,33 @@ pub(super) async fn pending_initial_roundtrip(
                 tx,
                 &server_initial,
                 client.initial.keys.as_ref().unwrap(),
-                &mut initial_flight,
+                output.next_batch(PacketNumberSpace::Initial).unwrap(),
                 (tls, &mut budget, &mut initial_ack_client, &mut route_ack),
             )
             .await;
         }
+        let handshake_flight = {
+            let OriginalInitialRoute::Pending(pending) =
+                routes.lookup_mut(path, ORIGINAL_DCID, now)
+            else {
+                panic!("ACK releases output without replacing the TLS route");
+            };
+            assert_eq!(
+                pending
+                    .context_mut()
+                    .stage_long_tls_output(&mut output)
+                    .unwrap(),
+                LongTlsQueueProgress::Queued
+            );
+            assert!(output.next_batch(PacketNumberSpace::Initial).is_none());
+            let handshake = output.next_batch(PacketNumberSpace::Handshake).unwrap();
+            assert_eq!(handshake.offset(), VarInt::ZERO);
+            assert!(matches!(
+                handshake.take_key_change(),
+                Some(KeyChange::OneRtt { .. })
+            ));
+            handshake
+        };
         let Some(KeyChange::Handshake {
             keys: client_handshake,
         }) = tls.write_hs(&mut Vec::new())
@@ -1384,7 +1411,7 @@ pub(super) async fn pending_initial_roundtrip(
             tx,
             &server_handshake,
             &client_handshake,
-            &mut handshake_flight,
+            handshake_flight,
             (tls, &mut budget, &mut ack_client, &mut route_ack),
         )
         .await;
