@@ -70,6 +70,11 @@ impl CryptoSendFlight {
         }
     }
 
+    #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+    pub(crate) const fn packet_kind(&self) -> V1PacketKind {
+        self.space
+    }
+
     /// Protect a CRYPTO datagram with the selected space's allocator and keys.
     /// The path budget is shared with other spaces on the same path.
     pub fn seal<'packet, 'state, P: LongPacketSealing>(

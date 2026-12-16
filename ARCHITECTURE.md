@@ -87,6 +87,9 @@ the timer, journal and allowance untouched; a protected number is not reused.
 The driver can draft directly from the route queue: the timer picks a live
 space and its flight picks an outstanding range across retained batches.
 The batch used for first sends is not a recovery cursor.
+Once the driver confirms key retirement, it can retire that flight, its queued
+CRYPTO and timer inputs together and reset probe backoff without dropping any
+other level. A pending TLS key change must be taken before this operation.
 
 The route feeds authenticated ACK callbacks into its batch. Only distinct
 submitted bytes count toward release, including out-of-order ACKs and

@@ -123,6 +123,38 @@ impl PendingLongTlsQueue {
         seal_due_probe_from_batches((&self.batches, space), prefix, send, timer, output)
     }
 
+    /// Retire the send history and queued CRYPTO for one discarded key level,
+    /// remove its timer inputs, and reset the path's probe backoff together.
+    ///
+    /// Call only after the driver has confirmed key retirement for this route
+    /// generation. The driver still owns receive keys, receive history and
+    /// any congestion accounting. Missing flights or an untaken TLS key change
+    /// at this level leave all state untouched and return false.
+    pub fn retire_long_flight(
+        &mut self,
+        flight: &mut Option<CryptoSendFlight>,
+        timers: &mut RecoveryTimers,
+        recovery: &mut PathRecovery,
+    ) -> bool {
+        let (space, timer) = match flight.as_ref().map(CryptoSendFlight::packet_kind) {
+            Some(V1PacketKind::Initial) => (PacketNumberSpace::Initial, &mut timers.initial),
+            Some(V1PacketKind::Handshake) => (PacketNumberSpace::Handshake, &mut timers.handshake),
+            _ => return false,
+        };
+        if self
+            .batches
+            .iter()
+            .any(|batch| batch.space == space && batch.key_change.is_some())
+        {
+            return false;
+        }
+        *flight = None;
+        self.batches.retain(|batch| batch.space != space);
+        *timer = Default::default();
+        recovery.keys_discarded(space);
+        true
+    }
+
     fn reclaim(&mut self) {
         self.batches.retain(|batch| !batch.is_reclaimable());
     }
@@ -772,6 +804,164 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retiring_initial_flight_drops_only_that_space_after_key_transfer() {
+        use quic_lattice_model::{RttEstimator, SpaceTimers};
+        use tls_lattice::rustls::{
+            crypto,
+            quic::{Side, v1_initial_keys},
+        };
+
+        #[cfg(feature = "tls-rustls-ring")]
+        #[allow(deprecated)]
+        let provider = crypto::ring::default_provider();
+        #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+        let provider = crypto::aws_lc_rs::default_provider();
+        let keys = v1_initial_keys(&provider, b"initial0", Side::Server).unwrap();
+        let mut drain = LongTlsDrain::new();
+        let limit = NonZeroUsize::new(32).unwrap();
+        let mut queue = PendingLongTlsQueue::new(NonZeroUsize::new(2).unwrap(), limit);
+        for (text, key_change) in [
+            (b"initial".as_slice(), Some(KeyChange::Handshake { keys })),
+            (b"handshake".as_slice(), None),
+        ] {
+            assert_eq!(
+                queue
+                    .stage(|budget| drain.take(budget, |out| {
+                        out.extend_from_slice(text);
+                        key_change
+                    }))
+                    .unwrap(),
+                LongTlsQueueProgress::Queued
+            );
+        }
+        let mut initial = Some(CryptoSendFlight::initial(2, 0));
+        let mut handshake = Some(CryptoSendFlight::handshake(2, 0));
+        let mut path = PathAmplification::unvalidated();
+        path.receive_attributed(1200);
+        let mut output = [0; 1200];
+        let [first, other] = [
+            (
+                PacketNumberSpace::Initial,
+                V1PacketKind::Initial,
+                &mut initial,
+            ),
+            (
+                PacketNumberSpace::Handshake,
+                V1PacketKind::Handshake,
+                &mut handshake,
+            ),
+        ]
+        .map(|(space, kind, flight)| {
+            let prefix = V1LongPrefix::new(kind, b"initial0", b"sender00", &[]).unwrap();
+            queue
+                .next_batch(space)
+                .unwrap()
+                .seal_next(
+                    (&prefix, PacketNumberWidth::Two),
+                    limit,
+                    (
+                        flight.as_mut().unwrap(),
+                        &mut PacketNumbers::new(),
+                        &mut path,
+                    ),
+                    Duration::ZERO,
+                    (&mut output, &TestSealer),
+                )
+                .unwrap()
+                .unwrap()
+                .commit()
+        });
+        let unit = Duration::from_millis(8);
+        let mut recovery = PathRecovery::new(RttEstimator::new(unit), unit);
+        recovery.probe_sent();
+        let mut timers = RecoveryTimers {
+            initial: initial.as_ref().unwrap().space_timers(Some(unit)),
+            handshake: handshake.as_ref().unwrap().space_timers(None),
+            application_data: SpaceTimers {
+                last_ack_eliciting_send: Some(unit),
+                ..SpaceTimers::default()
+            },
+        };
+        let original = timers;
+        assert!(!queue.retire_long_flight(&mut initial, &mut timers, &mut recovery));
+        assert!(initial.is_some());
+        assert_eq!(timers, original);
+        assert!(
+            queue
+                .retry_batch(PacketNumberSpace::Initial, first)
+                .is_some()
+        );
+        assert_eq!(
+            queue.stage(|_| panic!("blocked by old flight")).unwrap(),
+            LongTlsQueueProgress::Backpressured
+        );
+
+        assert!(matches!(
+            queue
+                .next_batch(PacketNumberSpace::Initial)
+                .unwrap()
+                .take_key_change(),
+            Some(KeyChange::Handshake { .. })
+        ));
+        assert!(queue.retire_long_flight(&mut initial, &mut timers, &mut recovery));
+        assert!(initial.is_none());
+        assert!(
+            queue
+                .retry_batch(PacketNumberSpace::Initial, first)
+                .is_none()
+        );
+        assert!(!queue.record_ack(PacketNumberSpace::Initial, first));
+        assert!(
+            queue
+                .retry_batch(PacketNumberSpace::Handshake, other)
+                .is_some()
+        );
+        assert_eq!(timers.initial, SpaceTimers::default());
+        assert_eq!(timers.handshake, original.handshake);
+        assert_eq!(timers.application_data, original.application_data);
+        let next = recovery
+            .next_deadline(timers, Duration::ZERO, ProbePhase::Handshake)
+            .unwrap();
+        assert_eq!(
+            (next.space, next.at),
+            (PacketNumberSpace::Handshake, unit * 3)
+        );
+        recovery.probe_sent();
+        assert!(!queue.retire_long_flight(&mut initial, &mut timers, &mut recovery));
+        assert_eq!(
+            recovery
+                .next_deadline(timers, Duration::ZERO, ProbePhase::Handshake)
+                .unwrap()
+                .at,
+            unit * 6
+        );
+
+        assert_eq!(
+            queue
+                .stage(|budget| drain.take(budget, |out| {
+                    out.extend_from_slice(b"next");
+                    None
+                }))
+                .unwrap(),
+            LongTlsQueueProgress::Queued
+        );
+        assert_eq!(
+            queue
+                .next_batch(PacketNumberSpace::Handshake)
+                .unwrap()
+                .offset()
+                .get(),
+            9
+        );
+        assert!(queue.record_ack(PacketNumberSpace::Handshake, other));
+        assert!(queue.retire_long_flight(&mut handshake, &mut timers, &mut recovery));
+        assert!(handshake.is_none());
+        assert_eq!(timers.handshake, SpaceTimers::default());
+        assert_eq!(timers.application_data, original.application_data);
+        assert!(queue.next_batch(PacketNumberSpace::Handshake).is_none());
     }
 
     #[test]
