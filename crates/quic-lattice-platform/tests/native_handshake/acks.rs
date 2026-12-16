@@ -24,7 +24,7 @@ pub(super) async fn acknowledge_short(
     // This test gives the model the post-handshake timer policy; it does not
     // implement QUIC's handshake-confirmation state machine.
     let timing =
-        quic_lattice_wire::decode_ack_timing(sender.tls.quic_transport_parameters().unwrap())
+        quic_lattice_wire::decode_ack_timing(sender.tls().quic_transport_parameters().unwrap())
             .unwrap();
     let (exponent, cap_ms, expected_micros) = if receiver.source == b"server00" {
         (5, 17, 224)

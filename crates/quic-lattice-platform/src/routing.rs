@@ -11,7 +11,10 @@ use crate::packet::{
 mod initial;
 pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
-pub use initial::{OpenClientInitialError, OpenedClientInitial, open_first_client_initial};
+pub use initial::{
+    OpenClientInitialError, OpenedClientInitial, StartInitialTlsError, StartedInitialTls,
+    open_first_client_initial,
+};
 
 pub use crate::packet::short::{
     RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,

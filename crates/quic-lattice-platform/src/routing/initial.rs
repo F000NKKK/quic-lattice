@@ -141,14 +141,18 @@ mod rustls {
     /// A tag-verified first Initial, with both server-local key directions.
     /// No session or ACK state has been created and no address is validated.
     pub struct OpenedClientInitial<'a, T> {
-        /// The packet opened inside the original receive buffer.
-        pub packet: OpenedLongPacket<'a>,
-        /// The untouched remainder of that same UDP payload.
-        pub remaining: &'a mut [u8],
-        /// Server-local Initial send and receive keys for this attempt.
-        pub keys: Keys,
-        /// The context provided by the caller's admission policy.
-        pub context: T,
+        pub(super) packet: OpenedLongPacket<'a>,
+        remaining: &'a mut [u8],
+        keys: Keys,
+        context: T,
+    }
+
+    impl<'a, T> OpenedClientInitial<'a, T> {
+        /// Returns the verified packet, original suffix, server-local keys
+        /// (both directions) and policy context for a caller-owned driver.
+        pub fn into_parts(self) -> (OpenedLongPacket<'a>, &'a mut [u8], Keys, T) {
+            (self.packet, self.remaining, self.keys, self.context)
+        }
     }
 
     /// Applies first-attempt policy, derives keys from the incoming original
@@ -193,3 +197,7 @@ mod rustls {
 
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use rustls::{OpenClientInitialError, OpenedClientInitial, open_first_client_initial};
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+mod session;
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+pub use session::{StartInitialTlsError, StartedInitialTls};

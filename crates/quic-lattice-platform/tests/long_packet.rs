@@ -473,10 +473,11 @@ fn first_client_initial_opens_inline_only_after_policy_allows_it() {
     let opened = open_first_client_initial(&mut datagram, false, &provider, allow)
         .unwrap()
         .unwrap();
-    assert_eq!(opened.context, 17);
-    assert_eq!(opened.packet.number().get(), 37);
-    assert_eq!(opened.packet.header().as_ptr(), base);
-    assert_eq!(opened.packet.payload(), &[1; 32]);
-    assert_eq!(opened.remaining.as_ptr(), base.wrapping_add(len));
-    assert_eq!(opened.remaining, &original[len..]);
+    let (packet, remaining, _, context) = opened.into_parts();
+    assert_eq!(context, 17);
+    assert_eq!(packet.number().get(), 37);
+    assert_eq!(packet.header().as_ptr(), base);
+    assert_eq!(packet.payload(), &[1; 32]);
+    assert_eq!(remaining.as_ptr(), base.wrapping_add(len));
+    assert_eq!(remaining, &original[len..]);
 }

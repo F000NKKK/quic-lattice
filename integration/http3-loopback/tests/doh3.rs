@@ -245,8 +245,8 @@ fn doh3_query_and_answer_over_authenticated_native_loopback() {
                     fixture::flight(&mut server, &mut client, &server_socket, &client_socket).await;
                 if client.application.is_some()
                     && server.application.is_some()
-                    && !client.tls.is_handshaking()
-                    && !server.tls.is_handshaking()
+                    && !client.tls().is_handshaking()
+                    && !server.tls().is_handshaking()
                 {
                     authenticated = true;
                     break;
@@ -256,17 +256,17 @@ fn doh3_query_and_answer_over_authenticated_native_loopback() {
             assert!(authenticated);
             assert!(client.reordered_handshake_seen());
             assert!(server.reordered_handshake_seen());
-            assert_eq!(client.tls.alpn_protocol(), Some(b"h3".as_slice()));
-            assert_eq!(server.tls.alpn_protocol(), Some(b"h3".as_slice()));
+            assert_eq!(client.tls().alpn_protocol(), Some(b"h3".as_slice()));
+            assert_eq!(server.tls().alpn_protocol(), Some(b"h3".as_slice()));
 
             let _retained_handshake_keys = (
                 fixture::handshake_keys(&client),
                 fixture::handshake_keys(&server),
             );
             let client_credit =
-                decode_initial_credit(server.tls.quic_transport_parameters().unwrap()).unwrap();
+                decode_initial_credit(server.tls().quic_transport_parameters().unwrap()).unwrap();
             let server_credit =
-                decode_initial_credit(client.tls.quic_transport_parameters().unwrap()).unwrap();
+                decode_initial_credit(client.tls().quic_transport_parameters().unwrap()).unwrap();
             let open = |role, direction, credit: quic_lattice_model::InitialCredit| {
                 StreamOpening::new(role, direction, credit.opening_limit(direction))
                     .unwrap()

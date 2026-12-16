@@ -45,6 +45,9 @@ pub struct RustlsCryptoReceive<'a> {
 }
 
 impl<'a> RustlsCryptoReceive<'a> {
+    pub(crate) const fn space(&self) -> Space {
+        self.space
+    }
     /// Binds caller-provided receive storage to Initial. At least 4096 data
     /// bytes are required, plus the associated presence bitmap (RFC 9000 §7.5).
     pub fn initial(bytes: &'a mut [u8], occupancy: &'a mut [u8]) -> Option<Self> {

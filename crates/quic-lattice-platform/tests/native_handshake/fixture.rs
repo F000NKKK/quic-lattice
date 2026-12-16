@@ -73,7 +73,7 @@ pub(super) fn peers<'a>(
     let [[ci, ch], [si, sh]] = &mut scratch.bytes;
     let [[cim, chm], [sim, shm]] = &mut scratch.occupancy;
     let client = Peer {
-        tls: client.start_quic_v1(client_params.to_vec()).unwrap(),
+        tls: Some(client.start_quic_v1(client_params.to_vec()).unwrap()),
         source: CLIENT_CID,
         destination: ORIGINAL_DCID,
         initial: Level::new(
@@ -82,16 +82,16 @@ pub(super) fn peers<'a>(
         ),
         handshake: Level::new(RustlsCryptoReceive::handshake(ch, chm).unwrap(), None),
         application: None,
-        initial_provider: None,
+        pending_initial: None,
     };
     let server = Peer {
-        tls: server.start_quic_v1(server_params.to_vec()).unwrap(),
+        tls: None,
         source: SERVER_CID,
         destination: CLIENT_CID,
         initial: Level::new(RustlsCryptoReceive::initial(si, sim).unwrap(), None),
         handshake: Level::new(RustlsCryptoReceive::handshake(sh, shm).unwrap(), None),
         application: None,
-        initial_provider: Some(crypto),
+        pending_initial: Some((crypto, server, server_params.to_vec())),
     };
     (client, server)
 }
@@ -117,16 +117,20 @@ impl<'a> Level<'a> {
 }
 
 pub(super) struct Peer<'a> {
-    pub(super) tls: Connection,
+    tls: Option<Connection>,
     pub(super) source: &'static [u8],
     destination: &'static [u8],
     initial: Level<'a>,
     handshake: Level<'a>,
     pub(super) application: Option<Keys>,
-    initial_provider: Option<Arc<crypto::CryptoProvider>>,
+    pending_initial: Option<(Arc<crypto::CryptoProvider>, RustlsServer, Vec<u8>)>,
 }
 
 impl Peer<'_> {
+    pub(super) fn tls(&self) -> &Connection {
+        self.tls.as_ref().expect("TLS session has started")
+    }
+
     pub(super) fn reordered_handshake_seen(&self) -> bool {
         self.handshake
             .history
@@ -147,11 +151,11 @@ pub(super) async fn flight(
     rx: &impl UdpSocket,
 ) -> bool {
     let mut handshake = Vec::new();
-    let changes = from.tls.write_hs(&mut handshake);
+    let changes = from.tls.as_mut().unwrap().write_hs(&mut handshake);
     assert!(
         !handshake.is_empty()
             || changes.is_some()
-            || from.tls.is_handshaking()
+            || from.tls().is_handshaking()
             || from.application.is_some()
     );
     if !handshake.is_empty() {
@@ -242,11 +246,16 @@ pub(super) async fn flight(
             assert!(!meta.truncated);
             // The fixture knows the original Initial route until the
             // client's destination switches to the server's chosen ID.
-            let (packet, tail) = if original_route && receiving.keys.is_none() {
+            let (packet, tail, delivered) = if original_route && receiving.keys.is_none() {
+                assert!(
+                    to.tls.is_none(),
+                    "server TLS must not start before seeing a Client Initial"
+                );
+                let (crypto, server, params) = to.pending_initial.take().unwrap();
                 let initial = open_first_client_initial(
                     &mut buffer[..meta.len],
                     meta.truncated,
-                    to.initial_provider.as_ref().unwrap(),
+                    &crypto,
                     |header| {
                         (header.destination_id() == ORIGINAL_DCID
                             && header.source_id() == CLIENT_CID
@@ -256,15 +265,17 @@ pub(super) async fn flight(
                 )
                 .unwrap()
                 .expect("policy admits the fixture client");
-                assert_eq!(
-                    receiving.history.record(initial.packet.number()),
-                    AckAdmission::New
-                );
+                let started = initial
+                    .start_tls(&server, params, &mut receiving.receive)
+                    .unwrap();
+                let (packet, tail, keys, ()) = started.initial.into_parts();
+                to.tls = Some(started.tls);
+                assert_eq!(receiving.history.record(packet.number()), AckAdmission::New);
                 routes
                     .register(ORIGINAL_DCID.try_into().unwrap(), ())
                     .unwrap();
-                receiving.keys = Some(initial.keys);
-                (initial.packet, initial.remaining)
+                receiving.keys = Some(keys);
+                (packet, tail, Some(started.delivered))
             } else {
                 let routed =
                     route_existing_v1_long(&routes, &mut buffer[..meta.len], meta.truncated)
@@ -279,7 +290,7 @@ pub(super) async fn flight(
                 else {
                     panic!("unexpected duplicate")
                 };
-                (packet, routed.remaining)
+                (packet, routed.remaining, None)
             };
             assert_eq!(packet.kind(), kind);
             assert!(tail.is_empty());
@@ -297,7 +308,12 @@ pub(super) async fn flight(
                 // server Initial source ID for later handshake packets.
                 to.destination = from.source;
             }
-            let delivered = receiving.receive.feed(&packet, &mut to.tls).unwrap();
+            let delivered = delivered.unwrap_or_else(|| {
+                receiving
+                    .receive
+                    .feed(&packet, to.tls.as_mut().unwrap())
+                    .unwrap()
+            });
             if !reordered {
                 assert_eq!(delivered, data.len());
             } else if start > 0 {

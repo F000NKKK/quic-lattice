@@ -293,12 +293,12 @@ fn native_handshake(scenario: Scenario) {
                     flight(&mut server, &mut client, &server_socket, &client_socket).await;
                 if client.application.is_some()
                     && server.application.is_some()
-                    && !client.tls.is_handshaking()
-                    && !server.tls.is_handshaking()
+                    && !client.tls().is_handshaking()
+                    && !server.tls().is_handshaking()
                 {
                     // Only use extension values once TLS has authenticated both flights.
                     let server_credit =
-                        decode_initial_credit(client.tls.quic_transport_parameters().unwrap())
+                        decode_initial_credit(client.tls().quic_transport_parameters().unwrap())
                             .unwrap();
                     if matches!(scenario, Scenario::Replay) {
                         replay::restore_stream(
@@ -349,7 +349,7 @@ fn native_handshake(scenario: Scenario) {
                         break;
                     }
                     let client_credit =
-                        decode_initial_credit(server.tls.quic_transport_parameters().unwrap())
+                        decode_initial_credit(server.tls().quic_transport_parameters().unwrap())
                             .unwrap();
                     let mut cs = ConnectionSend::new(server_credit.max_data, 2);
                     let mut ss = ConnectionSend::new(client_credit.max_data, 2);
@@ -431,20 +431,26 @@ fn native_handshake(scenario: Scenario) {
             }
         })
         .unwrap();
-    assert!(!client.tls.is_handshaking() && !server.tls.is_handshaking());
+    assert!(!client.tls().is_handshaking() && !server.tls().is_handshaking());
     assert!(client.application.is_some() && server.application.is_some());
-    assert_eq!(client.tls.alpn_protocol(), Some(&b"h3"[..]));
-    assert_eq!(server.tls.alpn_protocol(), Some(&b"h3"[..]));
-    assert_eq!(client.tls.quic_transport_parameters(), Some(SERVER_PARAMS));
-    assert_eq!(server.tls.quic_transport_parameters(), Some(CLIENT_PARAMS));
+    assert_eq!(client.tls().alpn_protocol(), Some(&b"h3"[..]));
+    assert_eq!(server.tls().alpn_protocol(), Some(&b"h3"[..]));
+    assert_eq!(
+        client.tls().quic_transport_parameters(),
+        Some(SERVER_PARAMS)
+    );
+    assert_eq!(
+        server.tls().quic_transport_parameters(),
+        Some(CLIENT_PARAMS)
+    );
     let label = b"quic-lattice native handshake test";
     assert_eq!(
         client
-            .tls
+            .tls()
             .export_keying_material([0; 32], label, None)
             .unwrap(),
         server
-            .tls
+            .tls()
             .export_keying_material([0; 32], label, None)
             .unwrap(),
     );

@@ -29,10 +29,10 @@ pub(super) async fn discard_after_expiry(
     let pto = ms(20);
     let local_offer = decode_max_idle_timeout(super::SERVER_PARAMS).unwrap();
     let peer_offer =
-        decode_max_idle_timeout(server.tls.quic_transport_parameters().unwrap()).unwrap();
+        decode_max_idle_timeout(server.tls().quic_transport_parameters().unwrap()).unwrap();
     assert_eq!(peer_offer, ms(150));
     assert_eq!(
-        decode_max_idle_timeout(client.tls.quic_transport_parameters().unwrap()).unwrap(),
+        decode_max_idle_timeout(client.tls().quic_transport_parameters().unwrap()).unwrap(),
         local_offer,
     );
     let deadline = |value: &ConnectionIdle| value.deadline(local_offer, peer_offer, pto);

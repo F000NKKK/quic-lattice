@@ -232,3 +232,12 @@ python3 scripts/check_architecture.py
 
 This declaration check does not establish authentication, packet correctness,
 transitive dependency identity or a production QUIC connection driver.
+
+### Starting server TLS
+
+Once policy has reserved a connection and fresh Initial CRYPTO storage,
+the opened first packet can start server TLS and feed its CRYPTO bytes in
+one operation. The caller publishes the route and records its first packet
+number only after successful startup. The same receive window is retained
+for later Initial fragments. No socket, Retry policy or ACK scheduling is
+created by this operation.
