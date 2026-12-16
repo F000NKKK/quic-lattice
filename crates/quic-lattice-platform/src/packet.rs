@@ -132,16 +132,17 @@ impl<'a> V1LongPacketMut<'a> {
         datagram: &'a mut [u8],
         expected: &[u8],
     ) -> Result<(Option<Self>, &'a mut [u8]), V1PacketError> {
-        let (packet, remaining, matched) = Self::split_projected(datagram, |id| id == expected)?;
+        let (packet, remaining, matched) =
+            Self::split_projected(datagram, |prefix| prefix.destination_id() == expected)?;
         Ok((matched.then_some(packet), remaining))
     }
 
     pub(crate) fn split_projected<R>(
         datagram: &'a mut [u8],
-        project: impl FnOnce(&[u8]) -> R,
+        project: impl FnOnce(V1PacketRef<'_>) -> R,
     ) -> Result<(Self, &'a mut [u8], R), V1PacketError> {
         let (prefix, _) = V1PacketRef::parse(datagram)?;
-        let route = project(prefix.destination_id());
+        let route = project(prefix);
         let (offset, kind, length) = (
             prefix.protected_offset(),
             prefix.kind(),

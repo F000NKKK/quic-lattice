@@ -8,6 +8,9 @@ use crate::packet::{
     receive_v1_short,
 };
 
+mod initial;
+pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
+
 pub use crate::packet::short::{
     RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,
 };
@@ -142,8 +145,9 @@ pub fn route_existing_v1_long<'r, 'p, T, const WIDTH: usize>(
     if truncated {
         return Err(HeaderError::Truncated.into());
     }
-    let (packet, remaining, selected) =
-        V1LongPacketMut::split_projected(datagram, |id| routes.lookup_entry(id))?;
+    let (packet, remaining, selected) = V1LongPacketMut::split_projected(datagram, |prefix| {
+        routes.lookup_entry(prefix.destination_id())
+    })?;
     Ok(selected.map(|(destination, route)| RoutedLongPrefix {
         route,
         destination,

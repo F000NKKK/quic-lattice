@@ -7,10 +7,9 @@ use mem_materia::native::{PoolError, SlabPool};
 use quic_lattice_model::LocalConnectionIds;
 use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, VarInt};
 use quic_lattice_platform::packet::{
-    ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer,
-    V1LongPacketMut, seal_v1_long,
+    ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer, seal_v1_long,
 };
-use quic_lattice_platform::routing::route_existing_v1_long;
+use quic_lattice_platform::routing::{route_existing_v1_long, split_first_client_initial};
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use std::sync::Arc;
@@ -240,10 +239,14 @@ pub(super) async fn flight(
                 && from.source == CLIENT_CID
                 && from.destination == ORIGINAL_DCID
             {
-                let (packet, tail) =
-                    V1LongPacketMut::split_for_destination(&mut buffer[..meta.len], ORIGINAL_DCID)
-                        .unwrap();
-                (packet.expect("fixture's initial dispatch"), tail)
+                let initial =
+                    split_first_client_initial(&mut buffer[..meta.len], meta.truncated, |header| {
+                        assert_eq!(header.destination_id(), ORIGINAL_DCID);
+                        assert_eq!(header.source_id(), CLIENT_CID);
+                        assert_eq!(header.initial_token(), Some(&[][..]));
+                    })
+                    .unwrap();
+                (initial.packet, initial.remaining)
             } else {
                 let routed =
                     route_existing_v1_long(&routes, &mut buffer[..meta.len], meta.truncated)

@@ -78,6 +78,13 @@ different-ID long packet with a known boundary. An undelimitable long
 packet ends that suffix. A terminal short packet must use the same exact
 ID and the selected connection's application-space keys.
 
+The first-client-Initial preflight for a server checks the UDP payload
+minimum, original destination ID length, and that the packet contains its
+own protection sample before a caller sees the borrowed IDs and token.
+It splits out the original packet and suffix without owning a listener,
+choosing Retry policy, or authenticating the address. Post-Retry attempts use
+a separate policy and must not go through the first-attempt entry point.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

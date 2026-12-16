@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Minimum UDP payload size for a QUIC v1 datagram that must validate its path.
+pub const V1_MIN_DATAGRAM_BYTES: usize = 1200;
+
 mod connection_idle;
 pub use connection_idle::ConnectionIdle;
 mod connection_receive;

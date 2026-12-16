@@ -2,7 +2,7 @@
 
 use core::{fmt, time::Duration};
 
-const MINIMUM_PATH_MTU: usize = 1200;
+use crate::V1_MIN_DATAGRAM_BYTES;
 
 /// Evidence associated with the path on which a challenge was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl<P: Copy + Eq, const N: usize> PathChallenges<P, N> {
             entry: Pending {
                 path,
                 data,
-                minimum_mtu: udp_payload_len >= MINIMUM_PATH_MTU,
+                minimum_mtu: udp_payload_len >= V1_MIN_DATAGRAM_BYTES,
                 expires_at,
             },
         })
