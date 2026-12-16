@@ -507,3 +507,18 @@ fn path_allowance_tracks_native_udp_payload_at_socket_admission() {
         })
         .unwrap();
 }
+
+#[test]
+fn pending_route_reassembles_one_client_hello_across_udp_reads() {
+    let mut runtime = Runtime::new().unwrap();
+    let sockets = NativeProvider::new(runtime.handle().reactor().clone());
+    runtime
+        .block_on_until(Instant::now() + Duration::from_secs(3), async {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let client = UdpBind::bind(&sockets, local).await.unwrap();
+            let server = UdpBind::bind(&sockets, local).await.unwrap();
+            fixture::pending_initial_roundtrip(&client, &server, CLIENT_PARAMS, SERVER_PARAMS)
+                .await;
+        })
+        .unwrap();
+}

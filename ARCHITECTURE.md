@@ -258,6 +258,14 @@ duplicate/expired registrations without disturbing existing routes. The
 first packet's framing and existing lookup borrow receive bytes. The socket
 driver schedules eviction, selects session keys and authenticates packets.
 
+After an admitted first packet, `start_pending_tls` returns the packet
+and the pending value for the original-Initial route. That value owns the
+same TLS session, keys, receive window, verified packet-number history and
+handshake permit. Subsequent packets feed that window only once; a tag
+failure leaves the route healthy, whereas a verified CRYPTO/TLS error
+requires retiring the route. The owner performs route registration, packet
+transmission and handshake promotion.
+
 The owner reads the earliest pending expiry from `OriginalInitialRoutes::next_deadline`
 and can use it alongside its receive wait. Refresh that deadline after an
 admission, promotion or retirement. A timer wake calls `evict_expired`,

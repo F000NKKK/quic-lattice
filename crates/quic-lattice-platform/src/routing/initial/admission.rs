@@ -81,6 +81,13 @@ impl<T> PendingInitial<T> {
         &mut self.context
     }
 
+    pub(super) fn map_context<U>(self, map: impl FnOnce(T) -> U) -> PendingInitial<U> {
+        PendingInitial {
+            context: map(self.context),
+            _permit: self._permit,
+        }
+    }
+
     /// Returns capacity and moves the caller's context into the next phase.
     pub fn into_context(self) -> T {
         self.context

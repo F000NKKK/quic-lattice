@@ -208,7 +208,10 @@ pub use rustls::{OpenClientInitialError, OpenedClientInitial, open_first_client_
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod session;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
-pub use session::{StartInitialTlsError, StartedInitialTls};
+pub use session::{
+    PendingInitialTls, PendingInitialTlsError, StartInitialTlsError, StartedInitialTls,
+    StartedPendingInitialTls,
+};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod admission;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]

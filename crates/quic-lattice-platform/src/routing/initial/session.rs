@@ -1,12 +1,17 @@
 use core::fmt;
+use quic_lattice_model::AckHistory;
+use quic_lattice_wire::V1PacketKind;
 use tls_lattice::rustls::{
     RustlsServer,
-    quic::{Connection, Error, Space},
+    quic::{Connection, Error, Keys, Space},
 };
 
-use crate::packet::{CryptoReceiveError, RustlsCryptoReceive};
+use crate::packet::{
+    CryptoReceiveError, OpenLongPacketError, OpenedLongPacket, ReceivedLongPacket,
+    RustlsCryptoReceive, RustlsPacketOpener, V1LongPacketMut,
+};
 
-use super::OpenedClientInitial;
+use super::{OpenedClientInitial, PendingInitial};
 
 /// Failure starting server TLS after Initial tag verification.
 #[derive(Debug)]
@@ -81,6 +86,160 @@ impl<'datagram, T> OpenedClientInitial<'datagram, T> {
             initial: self,
             delivered,
         })
+    }
+}
+
+/// Per-route server TLS and Initial receive state. The surrounding
+/// [PendingInitial] retains admission capacity until the owner retires it.
+pub struct PendingInitialTls<'window, T> {
+    tls: Connection,
+    keys: Keys,
+    receive: RustlsCryptoReceive<'window>,
+    history: AckHistory,
+    context: T,
+    failed: bool,
+}
+
+/// The first verified Initial and the state to register for follow-up packets.
+pub struct StartedPendingInitialTls<'packet, 'window, T> {
+    /// The opened first packet, already recorded and delivered exactly once.
+    pub packet: OpenedLongPacket<'packet>,
+    /// Untouched coalesced bytes, remaining in the receive buffer.
+    pub remaining: &'packet mut [u8],
+    /// Pending connection holding the original handshake permit.
+    pub pending: PendingInitial<PendingInitialTls<'window, T>>,
+    /// Number of contiguous bytes delivered to the same TLS instance.
+    pub delivered: usize,
+}
+
+/// Failure receiving an Initial on a pending route.
+#[derive(Debug)]
+pub enum PendingInitialTlsError {
+    /// A different packet space was supplied; the session is unchanged.
+    WrongSpace,
+    /// A previous CRYPTO or TLS failure requires the route to be retired.
+    Failed,
+    /// Packet protection did not verify; TLS and history are unchanged.
+    Packet(OpenLongPacketError<Error>),
+    /// Authenticated frames or TLS failed. Retire this attempt.
+    Receive(CryptoReceiveError),
+}
+
+impl fmt::Display for PendingInitialTlsError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongSpace => out.write_str("pending Initial TLS requires an Initial packet"),
+            Self::Failed => out.write_str("pending Initial TLS must be retired"),
+            Self::Packet(error) => fmt::Display::fmt(error, out),
+            Self::Receive(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for PendingInitialTlsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WrongSpace | Self::Failed => None,
+            Self::Packet(error) => Some(error),
+            Self::Receive(error) => Some(error),
+        }
+    }
+}
+
+impl<'packet, T> OpenedClientInitial<'packet, PendingInitial<T>> {
+    /// Starts TLS after admission and moves the original keys, permit and
+    /// caller-owned CRYPTO window into a pending-route value. The first
+    /// packet is recorded without re-opening or re-feeding it.
+    ///
+    /// The socket owner still registers the route, schedules ACKs and deadlines,
+    /// and enforces address validation. This is only the Initial receive space.
+    pub fn start_pending_tls<'window>(
+        self,
+        server: &RustlsServer,
+        transport_parameters: Vec<u8>,
+        mut receive: RustlsCryptoReceive<'window>,
+    ) -> Result<StartedPendingInitialTls<'packet, 'window, T>, StartInitialTlsError> {
+        let started = self.start_tls(server, transport_parameters, &mut receive)?;
+        let (packet, remaining, keys, pending) = started.initial.into_parts();
+        let mut history = AckHistory::new();
+        history.record(packet.number());
+        let pending = pending.map_context(|context| PendingInitialTls {
+            tls: started.tls,
+            keys,
+            receive,
+            history,
+            context,
+            failed: false,
+        });
+        Ok(StartedPendingInitialTls {
+            packet,
+            remaining,
+            pending,
+            delivered: started.delivered,
+        })
+    }
+}
+
+impl<T> PendingInitialTls<'_, T> {
+    /// The context selected by the original admission policy.
+    pub const fn context(&self) -> &T {
+        &self.context
+    }
+
+    /// Verified packet history for this Initial space.
+    pub const fn history(&self) -> &AckHistory {
+        &self.history
+    }
+
+    /// Initial keys for the socket owner to seal outgoing Initial packets.
+    pub const fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
+    /// This route's TLS state, unless it suffered a fatal receive error.
+    pub fn tls(&self) -> Option<&Connection> {
+        (!self.failed).then_some(&self.tls)
+    }
+
+    /// Mutably borrows TLS to drive other verified packet spaces or TLS output.
+    /// The Initial CRYPTO window and packet history remain in this route.
+    pub fn tls_mut(&mut self) -> Option<&mut Connection> {
+        (!self.failed).then_some(&mut self.tls)
+    }
+
+    /// Verifies and feeds one already-routed Initial in the original UDP
+    /// buffer. Duplicate or retired packet numbers deliver no CRYPTO.
+    /// On packet-protection failure only the packet bytes may have changed.
+    pub fn receive<'packet>(
+        &mut self,
+        packet: V1LongPacketMut<'packet>,
+    ) -> Result<(ReceivedLongPacket<'packet>, usize), PendingInitialTlsError> {
+        if self.failed {
+            return Err(PendingInitialTlsError::Failed);
+        }
+        if packet.kind() != V1PacketKind::Initial {
+            return Err(PendingInitialTlsError::WrongSpace);
+        }
+        let packet = packet
+            .receive(&mut self.history, &RustlsPacketOpener(&self.keys.remote))
+            .map_err(PendingInitialTlsError::Packet)?;
+        let delivered = match &packet {
+            ReceivedLongPacket::New(plain) => match self.receive.feed(plain, &mut self.tls) {
+                Ok(count) => count,
+                Err(error) => {
+                    self.failed = true;
+                    return Err(PendingInitialTlsError::Receive(error));
+                }
+            },
+            ReceivedLongPacket::Duplicate | ReceivedLongPacket::TooOld => 0,
+        };
+        Ok((packet, delivered))
+    }
+
+    /// Moves a healthy TLS session, its Initial keys and original context
+    /// out after the owner has removed the route and released its permit.
+    pub fn into_parts(self) -> Option<(Connection, Keys, T)> {
+        (!self.failed).then_some((self.tls, self.keys, self.context))
     }
 }
 

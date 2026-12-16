@@ -412,3 +412,177 @@ pub(super) async fn flight(
     }
     progressed
 }
+
+pub(super) async fn pending_initial_roundtrip(
+    tx: &impl UdpSocket,
+    rx: &impl UdpSocket,
+    client_params: &[u8],
+    server_params: &[u8],
+) {
+    use quic_lattice_platform::routing::{
+        OriginalInitialRoute, PendingInitialTlsError, RoutedInitialMut,
+    };
+
+    let mut scratch = Scratch::new();
+    let (mut client, mut server) = peers(&mut scratch, client_params, server_params);
+    let mut hello = Vec::new();
+    assert!(client.tls.as_mut().unwrap().write_hs(&mut hello).is_none());
+    assert!(hello.len() >= 4);
+    let chunk = hello.len().div_ceil(2).min(1000);
+    let count = hello.len().div_ceil(chunk);
+    let prefix = V1LongPrefix::new(V1PacketKind::Initial, ORIGINAL_DCID, CLIENT_CID, &[]).unwrap();
+    let width = PacketNumberWidth::Two;
+    let key = &client.initial.keys.as_ref().unwrap().local;
+    let (tls_server, params) = server.pending_initial.take().unwrap();
+    let provider = server.initial_crypto.as_deref().unwrap();
+    let slots = server.initial_slots.as_ref().unwrap();
+    let mut window = Some(server.initial.receive);
+    let mut params = Some(params);
+    let mut routes = OriginalInitialRoutes::new(1, 1);
+    let path = InitialPath {
+        local: rx.local_addr().unwrap(),
+        peer: tx.local_addr().unwrap(),
+    };
+    let now = Instant::now();
+    let expires = now + Duration::from_secs(3);
+    let mut delivered_total = 0;
+    for (number, damage) in [(0, false), (0, false), (1, true)]
+        .into_iter()
+        .chain((1..count).map(|id| (id, false)))
+    {
+        // The first admitted packet contains the tail, so TLS must wait for offset zero.
+        let start = (count - 1 - number) * chunk;
+        let mut frames = [0; 1200];
+        let protected = 1200 - prefix.encoded_len(width, 1200).unwrap();
+        let data_len = protected - width.bytes() - key.packet.tag_len();
+        let data = &hello[start..(start + chunk).min(hello.len())];
+        encode_crypto(VarInt::new(start as u64).unwrap(), data, &mut frames).unwrap();
+        let mut datagram = [0; 1200];
+        let len = seal_v1_long(
+            &prefix,
+            PacketNumber::new(number as u64).unwrap(),
+            width,
+            &frames[..data_len],
+            &mut datagram,
+            &RustlsPacketSealer(key),
+        )
+        .unwrap();
+        assert_eq!(len, 1200);
+        if damage {
+            datagram[len - 1] ^= 1;
+        }
+        tx.send_to(&datagram, path.local).await.unwrap();
+        let mut received = [0; 1400];
+        let meta = rx.recv_from(&mut received).await.unwrap();
+        assert_eq!(meta.peer, path.peer);
+        let base = received.as_ptr();
+
+        match slots
+            .try_route_or_open_mut(
+                &mut routes,
+                &mut received[..meta.len],
+                InitialDatagram {
+                    path,
+                    now,
+                    truncated: meta.truncated,
+                },
+                provider,
+                |_| {
+                    assert!(window.is_some(), "continuations reuse full admission");
+                    Some(FIXTURE_GENERATION)
+                },
+            )
+            .unwrap()
+        {
+            RoutedInitialMut::New(opened) => {
+                let started = opened
+                    .start_pending_tls(&tls_server, params.take().unwrap(), window.take().unwrap())
+                    .unwrap();
+                assert_eq!(started.packet.header().as_ptr(), base);
+                assert!(started.remaining.is_empty());
+                assert_eq!(started.delivered, 0);
+                delivered_total += started.delivered;
+                routes
+                    .register(path, ORIGINAL_DCID, now, expires, started.pending)
+                    .unwrap();
+            }
+            RoutedInitialMut::Existing(routed) => {
+                let context = routed.context.context_mut();
+                let result = context.receive(routed.packet);
+                if damage {
+                    assert!(matches!(result, Err(PendingInitialTlsError::Packet(_))));
+                    assert!(
+                        context.tls().is_some(),
+                        "failed packet protection does not poison TLS"
+                    );
+                    assert_eq!(context.history().ranges()[0].largest, 0);
+                } else {
+                    let (packet, delivered) = result.unwrap();
+                    if number == 0 {
+                        assert!(matches!(packet, ReceivedLongPacket::Duplicate));
+                        assert_eq!(delivered, 0);
+                    } else {
+                        let ReceivedLongPacket::New(packet) = packet else {
+                            panic!("new Initial");
+                        };
+                        assert_eq!(packet.header().as_ptr(), base);
+                        delivered_total += delivered;
+                        if number + 1 == count {
+                            let mut response = Vec::new();
+                            context.tls_mut().unwrap().write_hs(&mut response);
+                            assert!(
+                                !response.is_empty(),
+                                "the original TLS server produces its response"
+                            );
+                        }
+                    }
+                }
+            }
+            _ => panic!("expected the pending route"),
+        }
+    }
+    assert_eq!(delivered_total, hello.len());
+    assert_eq!(routes.next_deadline(), Some(expires));
+    let OriginalInitialRoute::Pending(pending) = routes.lookup(path, ORIGINAL_DCID, now) else {
+        panic!("one caller-owned session");
+    };
+    assert_eq!(*pending.context().context(), FIXTURE_GENERATION);
+    assert_eq!(
+        pending.context().tls().unwrap().alpn_protocol(),
+        Some(b"h3".as_slice())
+    );
+    // A verified, illegal frame fails this session rather than becoming
+    // normal packet loss. Even a formerly valid packet cannot resume it.
+    let mut frames = [0; 1200];
+    frames[..3].copy_from_slice(&[0x0a, 0x00, 0x00]); // empty STREAM in Initial
+    let protected = 1200 - prefix.encoded_len(width, 1200).unwrap();
+    let data_len = protected - width.bytes() - key.packet.tag_len();
+    let mut illegal = [0; 1200];
+    let len = seal_v1_long(
+        &prefix,
+        PacketNumber::new(count as u64).unwrap(),
+        width,
+        &frames[..data_len],
+        &mut illegal,
+        &RustlsPacketSealer(key),
+    )
+    .unwrap();
+    for retry in [false, true] {
+        let mut copy = illegal;
+        let routed = routes
+            .route_mut(path, now, &mut copy[..len], false)
+            .unwrap();
+        let OriginalInitialRoute::Pending(pending) = routed.context else {
+            panic!("route must remain owned until expiry");
+        };
+        let session = pending.context_mut();
+        let result = session.receive(routed.packet);
+        if retry {
+            assert!(matches!(result, Err(PendingInitialTlsError::Failed)));
+        } else {
+            assert!(matches!(result, Err(PendingInitialTlsError::Receive(_))));
+        }
+        assert!(session.tls().is_none());
+    }
+    assert_eq!(routes.evict_expired(expires), 1);
+}

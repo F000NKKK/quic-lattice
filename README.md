@@ -57,6 +57,8 @@ records the accepted send without creating a packet in flight.
 
 Native ACK tests also use peer-advertised ACK timing from the authenticated TLS extension. The parser borrows the extension bytes, applies RFC defaults, and rejects duplicate or out-of-range timing fields.
 
+A dedicated native UDP test keeps one pending server TLS session across Initial reads. A reordered ClientHello is fed exactly once; a duplicate or failed tag cannot advance TLS.
+
 The native UDP fixture also receives directly into a Materia lease, opens the short packet in place, and moves the original owner into a plaintext view. The fixture checks pointer identity even when the UDP payload starts after reserved headroom. Stream reassembly into its separate receive window is not included in this zero-copy guarantee.
 
 The wire layer also reads and writes RESET_STREAM and STOP_SENDING in caller storage. The receive model charges an authenticated reset’s final size once and keeps cancellation distinct from a clean FIN. A native UDP fixture verifies the encrypted RESET_STREAM path; the driver still owns stream scheduling and retransmission.
