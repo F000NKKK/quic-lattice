@@ -2,12 +2,15 @@ use core::fmt;
 use std::time::Instant;
 
 use quic_lattice_model::{
-    AckHistory, LocalConnectionIds, ReceiveWindowStorage, V1_MAX_CONNECTION_ID_LEN,
+    AckEvidence, AckHistory, LocalConnectionIds, ReceiveWindowStorage, V1_MAX_CONNECTION_ID_LEN,
 };
 use quic_lattice_wire::{V1PacketError, V1PacketKind, V1PacketRef};
 use tls_lattice::rustls::{RustlsServer, crypto::CryptoProvider, quic::Keys};
 
-use crate::packet::{BufferedRustlsCryptoReceive, ReceivedLongPacket};
+use crate::packet::{
+    BufferedRustlsCryptoReceive, CryptoSendFlight, ReceivedLongPacket, SentCryptoLong,
+    V1LongPacketMut,
+};
 use crate::routing::route_existing_v1_long;
 
 use super::{
@@ -96,6 +99,14 @@ pub struct HandshakeReceive<'space, S, const ACKS: usize> {
     pub history: &'space mut AckHistory<ACKS>,
     /// Reserved Handshake CRYPTO reassembly storage.
     pub crypto: &'space mut BufferedRustlsCryptoReceive<S>,
+}
+
+/// The issued route's Handshake receive storage and matching send history.
+pub struct RecoveringHandshakeReceive<'space, S, const ACKS: usize> {
+    /// Keys, admitted packet numbers and receive storage for this owner.
+    pub receive: HandshakeReceive<'space, S, ACKS>,
+    /// Exact flight for the same owner generation and Handshake number space.
+    pub flight: &'space mut CryptoSendFlight,
 }
 
 /// Dispatch of one Handshake packet to an already admitted TLS connection.
@@ -268,6 +279,76 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
         metadata: InitialDatagram,
         select: impl FnOnce(&T, &G) -> Option<HandshakeReceive<'space, H, ACKS>>,
     ) -> Result<HandshakeTlsDatagram<'packet>, HandshakeTlsDispatchError> {
+        self.dispatch_issued_handshake_tls(
+            issued,
+            datagram,
+            metadata,
+            |owner, generation, packet| {
+                let Some(space) = select(owner.context(), generation) else {
+                    return Ok(None);
+                };
+                owner
+                    .receive_handshake(packet, space.keys, space.history, space.crypto)
+                    .map(Some)
+            },
+        )
+    }
+
+    /// Use the same issued path and CID validation, and also reconcile
+    /// authenticated ACKs with this generation's exact Handshake send flight.
+    /// A selector miss, duplicate, or rejected ACK triggers no recovery callbacks.
+    pub fn receive_issued_handshake_tls_with_recovery<
+        'packet,
+        'space,
+        const WIDTH: usize,
+        G,
+        H: ReceiveWindowStorage + 'space,
+        const ACKS: usize,
+    >(
+        &mut self,
+        issued: &LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        select: impl FnOnce(&T, &G) -> Option<RecoveringHandshakeReceive<'space, H, ACKS>>,
+        on_acked: impl FnMut(SentCryptoLong),
+        on_evidence: impl FnMut(AckEvidence),
+    ) -> Result<HandshakeTlsDatagram<'packet>, HandshakeTlsDispatchError> {
+        self.dispatch_issued_handshake_tls(
+            issued,
+            datagram,
+            metadata,
+            |owner, generation, packet| {
+                let Some(space) = select(owner.context(), generation) else {
+                    return Ok(None);
+                };
+                let receive = space.receive;
+                owner
+                    .receive_handshake_with_recovery(
+                        packet,
+                        (receive.keys, receive.history, receive.crypto),
+                        space.flight,
+                        on_acked,
+                        on_evidence,
+                    )
+                    .map(Some)
+            },
+        )
+    }
+
+    fn dispatch_issued_handshake_tls<'packet, const WIDTH: usize, G>(
+        &mut self,
+        issued: &LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        receive: impl FnOnce(
+            &mut BufferedPendingInitialTls<S, T>,
+            &G,
+            V1LongPacketMut<'packet>,
+        ) -> Result<
+            Option<(ReceivedLongPacket<'packet>, usize)>,
+            PendingInitialTlsError,
+        >,
+    ) -> Result<HandshakeTlsDatagram<'packet>, HandshakeTlsDispatchError> {
         let routed = route_existing_v1_long(issued, datagram, metadata.truncated)
             .map_err(HandshakeTlsDispatchError::Framing)?;
         let Some(routed) = routed.filter(|routed| {
@@ -286,12 +367,11 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
                 PendingInitialTlsError::Failed,
             ));
         }
-        let Some(space) = select(owner.context(), &hint.generation) else {
+        let Some((packet, delivered)) = receive(owner, &hint.generation, routed.packet)
+            .map_err(HandshakeTlsDispatchError::Continue)?
+        else {
             return Ok(HandshakeTlsDatagram::Refused);
         };
-        let (packet, delivered) = owner
-            .receive_handshake(routed.packet, space.keys, space.history, space.crypto)
-            .map_err(HandshakeTlsDispatchError::Continue)?;
         Ok(HandshakeTlsDatagram::Received(ReceivedHandshakeTls {
             packet,
             remaining: routed.remaining,

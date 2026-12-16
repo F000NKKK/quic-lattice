@@ -431,6 +431,13 @@ struct FlightAckPeer {
     server_receive: AckHistory<8>,
 }
 
+type IssuedAckRoute<'a> = dyn FnMut(
+        &mut [u8],
+        &mut AckHistory<8>,
+        &mut quic_lattice_platform::packet::CryptoSendFlight,
+    ) -> usize
+    + 'a;
+
 async fn receive_server_flight(
     from: &impl UdpSocket,
     to: &impl UdpSocket,
@@ -438,10 +445,11 @@ async fn receive_server_flight(
     send: &Keys,
     receive: &Keys,
     crypto: &[u8],
-    (tls, budget, reply): (
+    (tls, budget, reply, route_ack): (
         &mut Connection,
         &mut quic_lattice_model::PathAmplification,
         &mut FlightAckPeer,
+        Option<&mut IssuedAckRoute<'_>>,
     ),
 ) {
     use quic_lattice_model::{AckRange, PacketNumbers};
@@ -565,39 +573,49 @@ async fn receive_server_flight(
     let incoming = from.recv_from(&mut wire).await.unwrap();
     assert_eq!(incoming.peer, peer);
     assert!(!incoming.truncated);
-    let (Some(packet), suffix) =
-        V1LongPacketMut::split_for_destination(&mut wire[..incoming.len], SERVER_CID).unwrap()
-    else {
-        panic!("long ACK targets the issued server ID");
-    };
-    assert_eq!(packet.kind(), kind);
-    assert!(suffix.is_empty());
-    let ReceivedLongPacket::New(plain) = packet
-        .receive(&mut reply.server_receive, &RustlsPacketOpener(&send.remote))
-        .unwrap()
-    else {
-        panic!("fresh authenticated long ACK");
-    };
-    let (FrameRef::Ack(frame), tail) = FrameRef::parse(plain.payload()).unwrap() else {
-        panic!("ACK, not CRYPTO");
-    };
-    assert_eq!(tail.is_empty(), kind == V1PacketKind::Handshake);
-    assert!(tail.iter().all(|&byte| byte == 0), "only Initial is padded");
-    assert_eq!(
-        frame.ranges().collect::<Vec<_>>(),
-        [AckRange {
-            smallest: 0,
-            largest: packets as u64 - 1
-        }]
-    );
-    budget.receive_attributed(incoming.len as u64);
-    flight
-        .apply_packet_acks(
-            &plain,
-            |range| accepted += range.len,
-            |evidence| assert!(evidence.newly_acked_ack_eliciting),
-        )
-        .unwrap();
+    if let Some(route) = route_ack {
+        assert_eq!(kind, V1PacketKind::Handshake);
+        accepted = route(
+            &mut wire[..incoming.len],
+            &mut reply.server_receive,
+            &mut flight,
+        );
+        budget.receive_attributed(incoming.len as u64);
+    } else {
+        let (Some(packet), suffix) =
+            V1LongPacketMut::split_for_destination(&mut wire[..incoming.len], SERVER_CID).unwrap()
+        else {
+            panic!("long ACK targets the issued server ID");
+        };
+        assert_eq!(packet.kind(), kind);
+        assert!(suffix.is_empty());
+        let ReceivedLongPacket::New(plain) = packet
+            .receive(&mut reply.server_receive, &RustlsPacketOpener(&send.remote))
+            .unwrap()
+        else {
+            panic!("fresh authenticated long ACK");
+        };
+        let (FrameRef::Ack(frame), tail) = FrameRef::parse(plain.payload()).unwrap() else {
+            panic!("ACK, not CRYPTO");
+        };
+        assert_eq!(tail.is_empty(), kind == V1PacketKind::Handshake);
+        assert!(tail.iter().all(|&byte| byte == 0), "only Initial is padded");
+        assert_eq!(
+            frame.ranges().collect::<Vec<_>>(),
+            [AckRange {
+                smallest: 0,
+                largest: packets as u64 - 1
+            }]
+        );
+        budget.receive_attributed(incoming.len as u64);
+        flight
+            .apply_packet_acks(
+                &plain,
+                |range| accepted += range.len,
+                |evidence| assert!(evidence.newly_acked_ack_eliciting),
+            )
+            .unwrap();
+    }
     assert_eq!(accepted, crypto.len());
     assert_eq!(flight.last_ack_eliciting_send(), None);
 }
@@ -934,7 +952,7 @@ pub(super) async fn pending_initial_roundtrip(
             pending.context().keys(),
             client.initial.keys.as_ref().unwrap(),
             &initial_flight,
-            (tls, &mut budget, &mut initial_ack_client),
+            (tls, &mut budget, &mut initial_ack_client, None),
         )
         .await;
         let Some(KeyChange::Handshake {
@@ -950,6 +968,116 @@ pub(super) async fn pending_initial_roundtrip(
             server_receive: AckHistory::new(),
         };
         ack_client.path.validate_address();
+        let mut data = [0; 4096];
+        let mut bitmap = [0; 512];
+        let mut receive = RustlsCryptoReceive::handshake(&mut data, &mut bitmap).unwrap();
+        use quic_lattice_platform::packet::CryptoSendFlight;
+        use quic_lattice_platform::routing::{
+            HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError,
+            RecoveringHandshakeReceive,
+        };
+        let mut route_ack = |wire: &mut [u8],
+                             history: &mut AckHistory<8>,
+                             flight: &mut CryptoSendFlight| {
+            let metadata = InitialDatagram {
+                path,
+                now,
+                truncated: false,
+            };
+            let mut denied = [0; 128];
+            let length = wire.len();
+            denied[..length].copy_from_slice(wire);
+            let mismatch = InitialDatagram {
+                path: InitialPath {
+                    local: path.local,
+                    peer: path.local,
+                },
+                ..metadata
+            };
+            assert!(matches!(routes.receive_issued_handshake_tls_with_recovery(
+                &issued, &mut denied[..length], mismatch,
+                |_, _| -> Option<RecoveringHandshakeReceive<'_, (&mut [u8], &mut [u8]), 8>> {
+                    panic!("wrong path cannot select send history")
+                }, |_| panic!("unadmitted ACK"), |_| panic!("unadmitted ACK"),
+            ).unwrap(), HandshakeTlsDatagram::Refused));
+            assert_eq!(&denied[..length], wire);
+            assert!(matches!(
+                    routes
+                        .receive_issued_handshake_tls_with_recovery(
+                            &issued,
+                            &mut denied[..length],
+                            metadata,
+                            |owner,
+                             hint|
+                             -> Option<
+                                RecoveringHandshakeReceive<'_, (&mut [u8], &mut [u8]), 8>,
+                            > {
+                                assert_eq!(
+                                    (*owner, *hint),
+                                    (FIXTURE_GENERATION, FIXTURE_GENERATION)
+                                );
+                                None
+                            },
+                            |_| panic!("stale generation must not apply ACK"),
+                            |_| panic!("stale generation must not apply ACK"),
+                        )
+                        .unwrap(),
+                    HandshakeTlsDatagram::Refused
+                ));
+            assert_eq!(&denied[..length], wire);
+            let mut accepted = 0;
+            let (mut selected, mut evidence) = (0, 0);
+            let result = routes
+                .receive_issued_handshake_tls_with_recovery(
+                    &issued,
+                    wire,
+                    metadata,
+                    |owner, hint| {
+                        selected += 1;
+                        same_generation(owner, hint).then_some(RecoveringHandshakeReceive {
+                            receive: HandshakeReceive {
+                                keys: &server_handshake,
+                                history,
+                                crypto: &mut receive,
+                            },
+                            flight,
+                        })
+                    },
+                    |range| accepted += range.len,
+                    |receipt| {
+                        assert!(receipt.newly_acked_ack_eliciting);
+                        evidence += 1;
+                    },
+                )
+                .unwrap();
+            let HandshakeTlsDatagram::Received(result) = result else {
+                panic!("issued ACK route");
+            };
+            assert_eq!((selected, evidence, result.delivered), (1, 1, 0));
+            assert!(matches!(result.packet, ReceivedLongPacket::New(_)));
+            let duplicate = routes
+                .receive_issued_handshake_tls_with_recovery(
+                    &issued,
+                    &mut denied[..length],
+                    metadata,
+                    |owner, hint| {
+                        same_generation(owner, hint).then_some(RecoveringHandshakeReceive {
+                            receive: HandshakeReceive {
+                                keys: &server_handshake,
+                                history,
+                                crypto: &mut receive,
+                            },
+                            flight,
+                        })
+                    },
+                    |_| panic!("duplicate ACK cannot retire a range"),
+                    |_| panic!("duplicate ACK cannot report evidence"),
+                )
+                .unwrap();
+            assert!(matches!(duplicate, HandshakeTlsDatagram::Received(received)
+                if received.delivered == 0 && matches!(received.packet, ReceivedLongPacket::Duplicate)));
+            accepted
+        };
         receive_server_flight(
             rx,
             tx,
@@ -957,7 +1085,7 @@ pub(super) async fn pending_initial_roundtrip(
             &server_handshake,
             &client_handshake,
             &handshake_flight,
-            (tls, &mut budget, &mut ack_client),
+            (tls, &mut budget, &mut ack_client, Some(&mut route_ack)),
         )
         .await;
         let mut finished = Vec::new();
@@ -984,13 +1112,7 @@ pub(super) async fn pending_initial_roundtrip(
             &RustlsPacketSealer(&client_handshake.local),
         )
         .unwrap();
-        let mut data = [0; 4096];
-        let mut bitmap = [0; 512];
-        let mut receive = RustlsCryptoReceive::handshake(&mut data, &mut bitmap).unwrap();
         let mut history = ack_client.server_receive;
-        use quic_lattice_platform::routing::{
-            HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError,
-        };
         let empty = LocalConnectionIds::new(0).unwrap();
         for (path_override, stamp, have_route, expected) in [
             (

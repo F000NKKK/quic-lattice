@@ -22,7 +22,7 @@ pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_ini
 pub use initial::{
     HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError, InitialTlsConfig,
     InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes, PendingIssuedInitial,
-    ReceivedHandshakeTls, ReceivedInitialTls,
+    ReceivedHandshakeTls, ReceivedInitialTls, RecoveringHandshakeReceive,
 };
 pub use initial::{
     InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,

@@ -48,6 +48,10 @@ The long-packet receive adapter preflights every ACK against the exact send
 history before any ranges retire or CRYPTO reaches TLS. A malformed later
 frame or unsent number cannot partially acknowledge an earlier frame.
 
+The issued-CID Handshake dispatcher can select keys, receive storage and
+the exact send flight together for the same live generation. Wrong path,
+expired or stale generation, and duplicate numbers cannot dispatch recovery.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and
