@@ -274,19 +274,25 @@ impl<T> OriginalInitialRoutes<T> {
     ) -> Result<FirstClientInitial<'packet, OriginalInitialRoute<&'table mut T>>, ClientInitialError>
     {
         split_first_client_initial(datagram, truncated, |header| {
-            let id = header.destination_id();
-            match self
-                .paths
-                .get_mut(&path)
-                .and_then(|aliases| aliases.iter_mut().find(|entry| entry.matches(id)))
-            {
-                Some(entry) if now < entry.deadline => {
-                    OriginalInitialRoute::Pending(&mut entry.route)
-                }
-                Some(_) => OriginalInitialRoute::Expired,
-                None => OriginalInitialRoute::Missing,
-            }
+            self.lookup_mut(path, header.destination_id(), now)
         })
+    }
+
+    pub(super) fn lookup_mut(
+        &mut self,
+        path: InitialPath,
+        id: &[u8],
+        now: Instant,
+    ) -> OriginalInitialRoute<&mut T> {
+        match self
+            .paths
+            .get_mut(&path)
+            .and_then(|aliases| aliases.iter_mut().find(|entry| entry.matches(id)))
+        {
+            Some(entry) if now < entry.deadline => OriginalInitialRoute::Pending(&mut entry.route),
+            Some(_) => OriginalInitialRoute::Expired,
+            None => OriginalInitialRoute::Missing,
+        }
     }
 
     /// Resolves an original Initial alias directly from borrowed ID bytes.

@@ -37,6 +37,25 @@ pub enum RoutedInitial<'packet, 'routes, R, T> {
     New(OpenedClientInitial<'packet, PendingInitial<T>>),
 }
 
+/// The disposition owned by a socket driver with exclusive access to pending routes.
+pub enum RoutedInitialMut<'packet, 'routes, R, T> {
+    /// An existing session and its unopened packet, without taking another slot.
+    Existing(FirstClientInitial<'packet, &'routes mut R>),
+    /// Matching alias expired. No existing state or fresh admission is exposed.
+    Expired,
+    /// The caller declined new admission. Bytes remain untouched.
+    Refused,
+    /// Verified packet with one pending slot. TLS has not started yet.
+    New(OpenedClientInitial<'packet, PendingInitial<T>>),
+}
+
+enum InitialDispatch<'packet, R, T> {
+    Existing(FirstClientInitial<'packet, R>),
+    Expired,
+    Refused,
+    New(OpenedClientInitial<'packet, PendingInitial<T>>),
+}
+
 /// Listener-wide limit for first-attempt QUIC handshakes, without a packet queue.
 pub struct InitialHandshakeSlots {
     slots: Arc<Semaphore>,
@@ -123,6 +142,53 @@ impl InitialHandshakeSlots {
         provider: &CryptoProvider,
         admit: impl FnOnce(V1PacketRef<'_>) -> Option<T>,
     ) -> Result<RoutedInitial<'packet, 'routes, R, T>, InitialAdmissionError> {
+        let dispatch =
+            self.dispatch_initial(datagram, metadata.truncated, provider, admit, |id| {
+                routes.lookup(metadata.path, id, metadata.now)
+            })?;
+        Ok(match dispatch {
+            InitialDispatch::Existing(packet) => RoutedInitial::Existing(packet),
+            InitialDispatch::Expired => RoutedInitial::Expired,
+            InitialDispatch::Refused => RoutedInitial::Refused,
+            InitialDispatch::New(packet) => RoutedInitial::New(packet),
+        })
+    }
+
+    /// Dispatches a received pre-Retry Initial in one bounded parse.
+    ///
+    /// The socket owner can advance a live route after verifying the packet
+    /// with that connection's keys, without removing the alias or refreshing
+    /// its deadline. Existing and expired routes bypass new admission even
+    /// with no free slots. Only a miss can run policy and open a first packet.
+    /// No socket, ACK, Retry or TLS session is created here.
+    pub fn try_route_or_open_mut<'packet, 'routes, R, T>(
+        &self,
+        routes: &'routes mut OriginalInitialRoutes<R>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        provider: &CryptoProvider,
+        admit: impl FnOnce(V1PacketRef<'_>) -> Option<T>,
+    ) -> Result<RoutedInitialMut<'packet, 'routes, R, T>, InitialAdmissionError> {
+        let dispatch =
+            self.dispatch_initial(datagram, metadata.truncated, provider, admit, move |id| {
+                routes.lookup_mut(metadata.path, id, metadata.now)
+            })?;
+        Ok(match dispatch {
+            InitialDispatch::Existing(packet) => RoutedInitialMut::Existing(packet),
+            InitialDispatch::Expired => RoutedInitialMut::Expired,
+            InitialDispatch::Refused => RoutedInitialMut::Refused,
+            InitialDispatch::New(packet) => RoutedInitialMut::New(packet),
+        })
+    }
+
+    fn dispatch_initial<'packet, R, T>(
+        &self,
+        datagram: &'packet mut [u8],
+        truncated: bool,
+        provider: &CryptoProvider,
+        admit: impl FnOnce(V1PacketRef<'_>) -> Option<T>,
+        lookup: impl FnOnce(&[u8]) -> OriginalInitialRoute<R>,
+    ) -> Result<InitialDispatch<'packet, R, T>, InitialAdmissionError> {
         use InitialAdmissionError as Error;
 
         enum Projected<R, A> {
@@ -131,44 +197,43 @@ impl InitialHandshakeSlots {
             Fresh(A),
         }
 
-        let initial =
-            split_first_client_initial(datagram, metadata.truncated, |header| {
-                match routes.lookup(metadata.path, header.destination_id(), metadata.now) {
-                    OriginalInitialRoute::Pending(route) => Projected::Existing(route),
-                    OriginalInitialRoute::Expired => Projected::Expired,
-                    OriginalInitialRoute::Missing => Projected::Fresh((|| {
-                        let permit = self.slots.try_acquire_owned().map_err(Error::Capacity)?;
-                        let Some(context) = admit(header) else {
-                            return Ok(None);
-                        };
-                        let keys = v1_initial_keys(provider, header.destination_id(), Side::Server)
-                            .map_err(OpenClientInitialError::Keys)
-                            .map_err(Error::Initial)?;
-                        Ok(Some((
-                            keys,
-                            PendingInitial {
-                                context,
-                                _permit: permit,
-                            },
-                        )))
-                    })()),
-                }
-            })
-            .map_err(OpenClientInitialError::Framing)
-            .map_err(Error::Initial)?;
+        let initial = split_first_client_initial(datagram, truncated, |header| {
+            match lookup(header.destination_id()) {
+                OriginalInitialRoute::Pending(route) => Projected::Existing(route),
+                OriginalInitialRoute::Expired => Projected::Expired,
+                OriginalInitialRoute::Missing => Projected::Fresh((|| {
+                    let permit = self.slots.try_acquire_owned().map_err(Error::Capacity)?;
+                    let Some(context) = admit(header) else {
+                        return Ok(None);
+                    };
+                    let keys = v1_initial_keys(provider, header.destination_id(), Side::Server)
+                        .map_err(OpenClientInitialError::Keys)
+                        .map_err(Error::Initial)?;
+                    Ok(Some((
+                        keys,
+                        PendingInitial {
+                            context,
+                            _permit: permit,
+                        },
+                    )))
+                })()),
+            }
+        })
+        .map_err(OpenClientInitialError::Framing)
+        .map_err(Error::Initial)?;
         match initial.context {
-            Projected::Existing(route) => Ok(RoutedInitial::Existing(FirstClientInitial {
+            Projected::Existing(route) => Ok(InitialDispatch::Existing(FirstClientInitial {
                 packet: initial.packet,
                 remaining: initial.remaining,
                 context: route,
             })),
-            Projected::Expired => Ok(RoutedInitial::Expired),
+            Projected::Expired => Ok(InitialDispatch::Expired),
             Projected::Fresh(new) => {
                 let Some((keys, pending)) = new? else {
-                    return Ok(RoutedInitial::Refused);
+                    return Ok(InitialDispatch::Refused);
                 };
                 open_admitted_initial(initial.packet, initial.remaining, keys, pending)
-                    .map(RoutedInitial::New)
+                    .map(InitialDispatch::New)
                     .map_err(Error::Initial)
             }
         }

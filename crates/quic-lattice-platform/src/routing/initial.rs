@@ -214,6 +214,7 @@ mod admission;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use admission::{
     InitialAdmissionError, InitialDatagram, InitialHandshakeSlots, PendingInitial, RoutedInitial,
+    RoutedInitialMut,
 };
 mod aliases;
 pub use aliases::{

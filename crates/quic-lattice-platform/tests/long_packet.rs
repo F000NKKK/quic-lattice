@@ -490,6 +490,7 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
     use quic_lattice_platform::routing::{
         ClientInitialError, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
         InitialPath, OpenClientInitialError, OriginalInitialRoutes, RoutedInitial,
+        RoutedInitialMut,
     };
     use quic_lattice_wire::V1LongPrefix;
     use std::time::{Duration, Instant};
@@ -599,11 +600,13 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
     .unwrap();
     let mut damaged = followup;
     damaged[followup_len - 1] ^= 1;
-    let packet = owners.route_mut(path, now, &mut damaged, false).unwrap();
-    let quic_lattice_platform::routing::OriginalInitialRoute::Pending(owner) = packet.context
+    let RoutedInitialMut::Existing(packet) = slots
+        .try_route_or_open_mut(&mut owners, &mut damaged, meta, &provider, no_policy)
+        .unwrap()
     else {
         panic!("damaged bytes must still route to the existing state");
     };
+    let owner = packet.context;
     assert!(
         packet
             .packet
@@ -611,11 +614,13 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
             .is_err()
     );
     assert_eq!(*owner.context(), 1);
-    let packet = owners.route_mut(path, now, &mut followup, false).unwrap();
-    let quic_lattice_platform::routing::OriginalInitialRoute::Pending(owner) = packet.context
+    let RoutedInitialMut::Existing(packet) = slots
+        .try_route_or_open_mut(&mut owners, &mut followup, meta, &provider, no_policy)
+        .unwrap()
     else {
-        panic!("verified fragment must use the same pending state");
+        panic!("verified follow-up must use the same pending state");
     };
+    let owner = packet.context;
     let opened = packet
         .packet
         .open(PacketNumber::new(1), &RustlsPacketOpener(&keys.local))
@@ -627,6 +632,24 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
         slots.try_route_or_open(&owners, &mut next, other, &provider, no_policy),
         Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
     ));
+    assert!(matches!(
+        slots.try_route_or_open_mut(
+            &mut owners,
+            &mut next,
+            InitialDatagram {
+                now: deadline,
+                ..meta
+            },
+            &provider,
+            no_policy
+        ),
+        Ok(RoutedInitialMut::Expired)
+    ));
+    assert!(matches!(
+        slots.try_route_or_open_mut(&mut owners, &mut next, other, &provider, no_policy),
+        Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
+    ));
+    assert_eq!(next, original);
     let pending = owners
         .take_pending(path, dcid, now, |owner| *owner.context() == 2)
         .unwrap();
@@ -638,6 +661,14 @@ fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
         "transfer keeps the slot until the receiving owner consumes it"
     );
     assert_eq!(pending.into_context(), 2);
+    let RoutedInitialMut::New(fresh) = slots
+        .try_route_or_open_mut(&mut owners, &mut next, other, &provider, |_| Some(3))
+        .unwrap()
+    else {
+        panic!("miss can acquire and verify a fresh packet");
+    };
+    assert_eq!(*fresh.into_parts().3.context(), 3);
+    next = original;
     let expired = slots
         .try_open(&mut next, false, &provider, |_| Some(2))
         .unwrap()
@@ -767,4 +798,122 @@ fn idle_initial_timer_returns_the_only_admission_slot_without_another_packet() {
         .unwrap()
         .unwrap();
     assert_eq!(reopened.into_parts().3.into_context(), 2);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn dispatches_native_udp_first_initial_then_reuses_the_pending_connection() {
+    use async_lattice::native::Runtime;
+    use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
+    use quic_lattice_platform::{
+        packet::{ReceivedLongPacket, RustlsPacketSealer, seal_v1_long},
+        routing::{
+            InitialDatagram, InitialHandshakeSlots, InitialPath, OriginalInitialRoutes,
+            RoutedInitialMut,
+        },
+    };
+    use quic_lattice_wire::{V1LongPrefix, V1PacketRef};
+    use std::time::{Duration, Instant};
+    use transport_lattice::{
+        NativeProvider,
+        platform::{UdpBind, UdpSocket},
+    };
+
+    #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
+    let crypto = crypto::ring::default_provider();
+    #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+    let crypto = crypto::aws_lc_rs::default_provider();
+
+    let mut runtime = Runtime::new().unwrap();
+    let provider = NativeProvider::new(runtime.handle().reactor().clone());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    runtime
+        .block_on_until(deadline, async {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let receiver = UdpBind::bind(&provider, local).await.unwrap();
+            let sender = UdpBind::bind(&provider, local).await.unwrap();
+            let local = receiver.local_addr().unwrap();
+            let peer = sender.local_addr().unwrap();
+            let path = InitialPath { local, peer };
+            let id = b"original";
+            let keys = v1_initial_keys(&crypto, id, Side::Client).unwrap();
+            let prefix = V1LongPrefix::new(V1PacketKind::Initial, id, b"client00", &[]).unwrap();
+            let slots = InitialHandshakeSlots::new(1);
+            let mut routes = OriginalInitialRoutes::new(1, 1);
+            let mut send = [0; V1_MIN_DATAGRAM_BYTES];
+            let mut received = [0; V1_MIN_DATAGRAM_BYTES];
+            for (packet_count, n) in [1, 1, 2].into_iter().enumerate() {
+                send.fill(0);
+                seal_v1_long(
+                    &prefix,
+                    PacketNumber::new(n).unwrap(),
+                    PacketNumberWidth::Two,
+                    &[0; 32],
+                    &mut send,
+                    &RustlsPacketSealer(&keys.local),
+                )
+                .unwrap();
+                sender.send_to(&send, local).await.unwrap();
+                let datagram = receiver.recv_from(&mut received).await.unwrap();
+                assert_eq!(datagram.peer, peer);
+                let meta = InitialDatagram {
+                    path: InitialPath {
+                        local,
+                        peer: datagram.peer,
+                    },
+                    now: Instant::now(),
+                    truncated: datagram.truncated,
+                };
+                let admit = |header: V1PacketRef<'_>| {
+                    assert_eq!(packet_count, 0, "continuations never go through admission");
+                    assert_eq!(header.destination_id(), id);
+                    Some(AckHistory::<4>::new())
+                };
+                let result = slots
+                    .try_route_or_open_mut(
+                        &mut routes,
+                        &mut received[..datagram.len],
+                        meta,
+                        &crypto,
+                        admit,
+                    )
+                    .unwrap();
+                if packet_count == 0 {
+                    let RoutedInitialMut::New(initial) = result else {
+                        panic!("first disposition");
+                    };
+                    let (packet, _, _, mut pending) = initial.into_parts();
+                    assert_eq!(packet.number().get(), n);
+                    pending.context_mut().record(packet.number());
+                    routes
+                        .register(path, id, meta.now, deadline, pending)
+                        .unwrap();
+                } else {
+                    let RoutedInitialMut::Existing(existing) = result else {
+                        panic!("existing disposition");
+                    };
+                    let verified = existing
+                        .packet
+                        .receive(
+                            existing.context.context_mut(),
+                            &RustlsPacketOpener(&keys.local),
+                        )
+                        .unwrap();
+                    match (packet_count, verified) {
+                        (1, ReceivedLongPacket::Duplicate) => (),
+                        (2, ReceivedLongPacket::New(packet)) => {
+                            assert_eq!(packet.number().get(), n)
+                        }
+                        _ => panic!("incorrect packet history"),
+                    }
+                    assert_eq!(routes.next_deadline(), Some(deadline));
+                }
+            }
+            let pending = routes
+                .take_pending(path, id, Instant::now(), |_| true)
+                .unwrap();
+            assert_eq!(pending.context().ranges()[0].largest, 2);
+        })
+        .unwrap();
 }

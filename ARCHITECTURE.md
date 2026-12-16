@@ -277,3 +277,9 @@ verifies the packet before advancing the resident connection; the index
 retains the alias and its original deadline. `PendingInitial::context_mut`
 does not release admission capacity. Missing and expired routes expose no
 mutable state. This is not established-CID dispatch or an endpoint driver.
+
+The socket owner can instead call `try_route_or_open_mut` to combine the
+existing-state borrow and the fresh admission path without parsing the
+first packet twice. Existing and expired aliases still precede capacity
+checks and new-admission policy. A match does not authenticate the packet;
+on a miss the verified-first-packet result holds one pending permit.

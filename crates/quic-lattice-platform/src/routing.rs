@@ -13,8 +13,8 @@ pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_ini
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use initial::{
     InitialAdmissionError, InitialDatagram, InitialHandshakeSlots, OpenClientInitialError,
-    OpenedClientInitial, PendingInitial, RoutedInitial, StartInitialTlsError, StartedInitialTls,
-    open_first_client_initial,
+    OpenedClientInitial, PendingInitial, RoutedInitial, RoutedInitialMut, StartInitialTlsError,
+    StartedInitialTls, open_first_client_initial,
 };
 pub use initial::{
     InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,
