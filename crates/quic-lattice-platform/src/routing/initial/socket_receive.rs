@@ -1,7 +1,7 @@
 use core::fmt;
 use std::time::Instant;
 
-use quic_lattice_model::{ReceiveWindowStorage, V1_MAX_CONNECTION_ID_LEN};
+use quic_lattice_model::{LocalConnectionIds, ReceiveWindowStorage, V1_MAX_CONNECTION_ID_LEN};
 use quic_lattice_wire::V1PacketRef;
 use tls_lattice::rustls::{RustlsServer, crypto::CryptoProvider};
 
@@ -9,8 +9,9 @@ use crate::packet::{BufferedRustlsCryptoReceive, ReceivedLongPacket};
 
 use super::{
     BufferedPendingInitialTls, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
-    OriginalInitialRoutes, PendingInitial, PendingInitialTlsError, RegisterInitialRouteError,
-    RoutedInitialMut, StartInitialTlsError,
+    InitialPath, OpenClientInitialError, OriginalInitialRoute, OriginalInitialRoutes,
+    PendingInitial, PendingInitialTlsError, PromoteInitialRouteError, RegisterInitialRouteError,
+    RoutedInitialMut, StartInitialTlsError, TakeInitialRouteError, split_client_initial,
 };
 
 /// Dedicated storage and policy values for a tag-verified, newly admitted Initial.
@@ -29,7 +30,7 @@ pub struct InitialTlsConfig<'server, S> {
 pub enum InitialTlsDatagram<'packet> {
     /// Existing alias, but the original deadline elapsed before this dispatch.
     Expired,
-    /// New attempt refused by address or admission policy; bytes untouched.
+    /// Admission or issued-alias lookup refused; bytes untouched.
     Refused,
     /// First packet opened, but the owner could not provision its TLS state.
     NoSession,
@@ -87,6 +88,108 @@ impl std::error::Error for InitialTlsDispatchError {
 /// Caller-owned state for tag-verified original Initials.
 pub type PendingInitialTlsRoutes<S, T> =
     OriginalInitialRoutes<PendingInitial<BufferedPendingInitialTls<S, T>>>;
+
+/// A server-issued CID's reference to a still-live original Initial owner.
+///
+/// This is a lookup hint, not a second TLS session or proof of peer identity.
+/// Supply connection generations that cannot repeat while an issued alias
+/// can remain in the index. Retire the hint when its original attempt ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingIssuedInitial<G> {
+    path: InitialPath,
+    original_id: [u8; V1_MAX_CONNECTION_ID_LEN],
+    len: usize,
+    generation: G,
+}
+
+impl<G> PendingIssuedInitial<G> {
+    /// Generation to match when retiring a pending issued hint.
+    pub const fn generation(&self) -> &G {
+        &self.generation
+    }
+}
+
+impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
+    /// Add a locally issued CID without removing the client's original alias.
+    /// The listener owns the resulting table entry and must retire it on expiry
+    /// or completion. Only a live, healthy route can publish a hint.
+    pub fn bind_issued_initial<const WIDTH: usize, G>(
+        &self,
+        path: InitialPath,
+        original_id: &[u8],
+        now: Instant,
+        issued: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        issued_id: [u8; WIDTH],
+        generation: impl FnOnce(&T) -> Option<G>,
+    ) -> Result<(), PromoteInitialRouteError> {
+        issued.try_register_with(issued_id, || {
+            use PromoteInitialRouteError::Original;
+            let source = match self.lookup(path, original_id, now) {
+                OriginalInitialRoute::Missing => {
+                    return Err(Original(TakeInitialRouteError::Missing));
+                }
+                OriginalInitialRoute::Expired => {
+                    return Err(Original(TakeInitialRouteError::Expired));
+                }
+                OriginalInitialRoute::Pending(source) => source.context(),
+            };
+            let generation = source
+                .tls()
+                .and_then(|_| generation(source.context()))
+                .ok_or(Original(TakeInitialRouteError::StaleOwner))?;
+            let mut id = [0; V1_MAX_CONNECTION_ID_LEN];
+            id[..original_id.len()].copy_from_slice(original_id);
+            Ok(PendingIssuedInitial {
+                path,
+                original_id: id,
+                len: original_id.len(),
+                generation,
+            })
+        })
+    }
+
+    /// Receive an Initial sent to a server-issued CID on its original path.
+    /// A miss or stale generation does not admit a new attempt. The original
+    /// TLS state, Initial keys, ACK history and deadline are reused.
+    /// Route any non-Initial or coalesced packets in their own packet space.
+    pub fn receive_issued_initial_tls<'packet, const WIDTH: usize, G>(
+        &mut self,
+        issued: &LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        is_current: impl FnOnce(&T, &G) -> bool,
+    ) -> Result<InitialTlsDatagram<'packet>, InitialTlsDispatchError> {
+        // The v1 original-ID minimum does not constrain a locally issued CID.
+        let initial = split_client_initial(datagram, metadata.truncated, 0, |header| {
+            issued.lookup(header.destination_id())
+        })
+        .map_err(|error| {
+            InitialTlsDispatchError::Admission(InitialAdmissionError::Initial(
+                OpenClientInitialError::Framing(error),
+            ))
+        })?;
+        let Some(hint) = initial.context.filter(|hint| hint.path == metadata.path) else {
+            return Ok(InitialTlsDatagram::Refused);
+        };
+        let owner = match self.lookup_mut(hint.path, &hint.original_id[..hint.len], metadata.now) {
+            OriginalInitialRoute::Missing => return Ok(InitialTlsDatagram::Refused),
+            OriginalInitialRoute::Expired => return Ok(InitialTlsDatagram::Expired),
+            OriginalInitialRoute::Pending(owner) => owner.context_mut(),
+        };
+        if !is_current(owner.context(), &hint.generation) {
+            return Ok(InitialTlsDatagram::Refused);
+        }
+        let (packet, delivered) = owner
+            .receive(initial.packet)
+            .map_err(InitialTlsDispatchError::Continue)?;
+        Ok(InitialTlsDatagram::Received(ReceivedInitialTls {
+            packet,
+            remaining: initial.remaining,
+            delivered,
+            started: false,
+        }))
+    }
+}
 
 impl InitialHandshakeSlots {
     /// Receives a pre-Retry Initial in place. A miss runs admission policy,

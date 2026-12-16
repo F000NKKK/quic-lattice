@@ -72,6 +72,15 @@ pub fn split_first_client_initial<T>(
     truncated: bool,
     inspect: impl FnOnce(V1PacketRef<'_>) -> T,
 ) -> Result<FirstClientInitial<'_, T>, ClientInitialError> {
+    split_client_initial(datagram, truncated, MIN_ORIGINAL_DCID, inspect)
+}
+
+fn split_client_initial<T>(
+    datagram: &mut [u8],
+    truncated: bool,
+    destination_minimum: usize,
+    inspect: impl FnOnce(V1PacketRef<'_>) -> T,
+) -> Result<FirstClientInitial<'_, T>, ClientInitialError> {
     if truncated {
         return Err(ClientInitialError::Truncated);
     }
@@ -82,7 +91,7 @@ pub fn split_first_client_initial<T>(
         if prefix.kind() != V1PacketKind::Initial {
             return Err(ClientInitialError::NotInitial);
         }
-        if prefix.destination_id().len() < MIN_ORIGINAL_DCID {
+        if prefix.destination_id().len() < destination_minimum {
             return Err(ClientInitialError::DestinationTooShort);
         }
         if prefix.wire().len() - prefix.protected_offset() < MIN_INITIAL_PROTECTED_BYTES {
@@ -221,7 +230,7 @@ pub use session::{
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use socket_receive::{
     InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
-    ReceivedInitialTls,
+    PendingIssuedInitial, ReceivedInitialTls,
 };
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod admission;

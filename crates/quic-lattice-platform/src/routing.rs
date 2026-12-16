@@ -25,7 +25,7 @@ pub use initial::{
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use initial::{
     InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
-    ReceivedInitialTls,
+    PendingIssuedInitial, ReceivedInitialTls,
 };
 
 pub use crate::packet::short::{

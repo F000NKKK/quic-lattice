@@ -456,6 +456,11 @@ pub(super) async fn pending_initial_roundtrip(
     let storage_address = probe_lease.as_ref().as_ptr();
     drop(probe_lease);
     let mut routes = OriginalInitialRoutes::new(1, 1);
+    let issued_id = <[u8; SERVER_CID.len()]>::try_from(SERVER_CID).unwrap();
+    let mut issued = LocalConnectionIds::new(1).unwrap();
+    let issued_prefix =
+        V1LongPrefix::new(V1PacketKind::Initial, &issued_id, CLIENT_CID, &[]).unwrap();
+    let same_generation = |owner: &u8, hint: &u8| owner == hint;
     let path = InitialPath {
         local: rx.local_addr().unwrap(),
         peer: tx.local_addr().unwrap(),
@@ -471,13 +476,14 @@ pub(super) async fn pending_initial_roundtrip(
         // The first admitted packet contains the tail, so TLS must wait for offset zero.
         let start = (count - 1 - number) * chunk;
         let mut frames = [0; 1200];
-        let protected = 1200 - prefix.encoded_len(width, 1200).unwrap();
+        let wire_prefix = if number == 0 { &prefix } else { &issued_prefix };
+        let protected = 1200 - wire_prefix.encoded_len(width, 1200).unwrap();
         let data_len = protected - width.bytes() - key.packet.tag_len();
         let data = &hello[start..(start + chunk).min(hello.len())];
         encode_crypto(VarInt::new(start as u64).unwrap(), data, &mut frames).unwrap();
         let mut datagram = [0; 1200];
         let len = seal_v1_long(
-            &prefix,
+            wire_prefix,
             PacketNumber::new(number as u64).unwrap(),
             width,
             &frames[..data_len],
@@ -530,35 +536,90 @@ pub(super) async fn pending_initial_roundtrip(
             );
         }
 
-        let result = slots.receive_initial_tls(
-            &mut routes,
-            &mut received[..meta.len],
-            InitialDatagram {
+        let result = if number != 0 {
+            let metadata = InitialDatagram {
                 path,
                 now,
                 truncated: meta.truncated,
-            },
-            provider,
-            |header| {
-                admissions += 1;
-                assert_eq!(header.destination_id(), ORIGINAL_DCID);
-                Some(FIXTURE_GENERATION)
-            },
-            |owner| {
-                assert_eq!(*owner, FIXTURE_GENERATION);
-                let mut lease = storage_pool.try_acquire().unwrap();
-                assert_eq!(lease.as_ref().as_ptr(), storage_address);
-                lease.as_mut().fill(0xff);
-                let storage = ContiguousReceiveStorage::new(lease, 4096).unwrap();
-                let receive = BufferedRustlsCryptoReceive::initial_in(storage).unwrap();
-                Some(InitialTlsConfig {
-                    server: &tls_server,
-                    transport_parameters: params.take().unwrap(),
-                    receive,
-                    deadline: expires,
-                })
-            },
-        );
+            };
+            let mut unrelated = received;
+            let wrong_path = InitialPath {
+                peer: "127.0.0.1:1".parse().unwrap(),
+                ..path
+            };
+            assert!(matches!(
+                routes.receive_issued_initial_tls(
+                    &issued,
+                    &mut unrelated[..meta.len],
+                    InitialDatagram {
+                        path: wrong_path,
+                        ..metadata
+                    },
+                    |_, _| panic!("the wrong path must not inspect the owner")
+                ),
+                Ok(InitialTlsDatagram::Refused)
+            ));
+            assert_eq!(unrelated, received);
+            assert!(matches!(
+                routes.receive_issued_initial_tls(
+                    &issued,
+                    &mut unrelated[..meta.len],
+                    metadata,
+                    |_, _| false
+                ),
+                Ok(InitialTlsDatagram::Refused)
+            ));
+            assert_eq!(unrelated, received);
+            assert!(matches!(
+                routes.receive_issued_initial_tls(
+                    &issued,
+                    &mut unrelated[..meta.len],
+                    InitialDatagram {
+                        now: expires,
+                        ..metadata
+                    },
+                    |_, _| panic!("expired original owner")
+                ),
+                Ok(InitialTlsDatagram::Expired)
+            ));
+            assert_eq!(unrelated, received);
+            routes.receive_issued_initial_tls(
+                &issued,
+                &mut received[..meta.len],
+                metadata,
+                same_generation,
+            )
+        } else {
+            slots.receive_initial_tls(
+                &mut routes,
+                &mut received[..meta.len],
+                InitialDatagram {
+                    path,
+                    now,
+                    truncated: meta.truncated,
+                },
+                provider,
+                |header| {
+                    admissions += 1;
+                    assert_eq!(header.destination_id(), ORIGINAL_DCID);
+                    Some(FIXTURE_GENERATION)
+                },
+                |owner| {
+                    assert_eq!(*owner, FIXTURE_GENERATION);
+                    let mut lease = storage_pool.try_acquire().unwrap();
+                    assert_eq!(lease.as_ref().as_ptr(), storage_address);
+                    lease.as_mut().fill(0xff);
+                    let storage = ContiguousReceiveStorage::new(lease, 4096).unwrap();
+                    let receive = BufferedRustlsCryptoReceive::initial_in(storage).unwrap();
+                    Some(InitialTlsConfig {
+                        server: &tls_server,
+                        transport_parameters: params.take().unwrap(),
+                        receive,
+                        deadline: expires,
+                    })
+                },
+            )
+        };
         if damage {
             assert!(matches!(
                 result,
@@ -579,6 +640,21 @@ pub(super) async fn pending_initial_roundtrip(
         };
         assert!(received.remaining.is_empty());
         if received.started {
+            routes
+                .bind_issued_initial(
+                    path,
+                    ORIGINAL_DCID,
+                    now,
+                    &mut issued,
+                    issued_id,
+                    |generation| Some(*generation),
+                )
+                .unwrap();
+            assert_eq!(
+                issued.lookup(&issued_id).unwrap().generation(),
+                &FIXTURE_GENERATION
+            );
+            assert_eq!(routes.next_deadline(), Some(expires));
             assert_eq!(received.delivered, 0);
             assert!(matches!(
                 routes.lookup(path, ORIGINAL_DCID, now),
@@ -687,6 +763,11 @@ pub(super) async fn pending_initial_roundtrip(
         Err(PoolError::Exhausted)
     ));
     assert_eq!(routes.evict_expired(expires), 1);
+    assert!(
+        issued
+            .take_if(&issued_id, |hint| *hint.generation() == FIXTURE_GENERATION)
+            .is_some()
+    );
     let recovered = storage_pool.try_acquire().unwrap();
     assert_eq!(recovered.as_ref().as_ptr(), storage_address);
     assert_eq!(recovered.as_ref()[4096..], [0; 512]);

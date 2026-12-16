@@ -90,7 +90,7 @@ impl fmt::Display for TakeInitialRouteError {
 
 impl std::error::Error for TakeInitialRouteError {}
 
-/// Refusal to move an original Initial owner to an issued route.
+/// Refusal to bind an issued route to an original Initial owner or transfer it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromoteInitialRouteError {
     /// There is no live original alias for the expected owner.
