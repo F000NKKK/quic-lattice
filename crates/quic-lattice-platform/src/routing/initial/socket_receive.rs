@@ -1,11 +1,14 @@
 use core::fmt;
 use std::time::Instant;
 
-use quic_lattice_model::{LocalConnectionIds, ReceiveWindowStorage, V1_MAX_CONNECTION_ID_LEN};
-use quic_lattice_wire::V1PacketRef;
-use tls_lattice::rustls::{RustlsServer, crypto::CryptoProvider};
+use quic_lattice_model::{
+    AckHistory, LocalConnectionIds, ReceiveWindowStorage, V1_MAX_CONNECTION_ID_LEN,
+};
+use quic_lattice_wire::{V1PacketError, V1PacketKind, V1PacketRef};
+use tls_lattice::rustls::{RustlsServer, crypto::CryptoProvider, quic::Keys};
 
 use crate::packet::{BufferedRustlsCryptoReceive, ReceivedLongPacket};
+use crate::routing::route_existing_v1_long;
 
 use super::{
     BufferedPendingInitialTls, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
@@ -81,6 +84,63 @@ impl std::error::Error for InitialTlsDispatchError {
             Self::Start(error) => error,
             Self::Continue(error) => error,
             Self::Register(error) => error,
+        })
+    }
+}
+
+/// The verified owner's independent Handshake receive space.
+pub struct HandshakeReceive<'space, S, const ACKS: usize> {
+    /// Handshake secrets for this connection generation, not Initial keys.
+    pub keys: &'space Keys,
+    /// Handshake packet-number history.
+    pub history: &'space mut AckHistory<ACKS>,
+    /// Reserved Handshake CRYPTO reassembly storage.
+    pub crypto: &'space mut BufferedRustlsCryptoReceive<S>,
+}
+
+/// Dispatch of one Handshake packet to an already admitted TLS connection.
+pub enum HandshakeTlsDatagram<'packet> {
+    /// The original owner's deadline elapsed; no packet bytes were changed.
+    Expired,
+    /// No matching live issued route or receive space; no packet bytes were changed.
+    Refused,
+    /// This packet was authenticated and classified in the existing TLS session.
+    Received(ReceivedHandshakeTls<'packet>),
+}
+
+/// Handshake packet and untouched coalesced suffix in the original read buffer.
+pub struct ReceivedHandshakeTls<'packet> {
+    /// New authenticated packet or duplicate/retired packet number.
+    pub packet: ReceivedLongPacket<'packet>,
+    /// Remaining bytes; apply the correct route and space checks before using them.
+    pub remaining: &'packet mut [u8],
+    /// Count of contiguous Handshake CRYPTO bytes actually delivered to TLS.
+    pub delivered: usize,
+}
+
+/// Failure to receive a Handshake packet on a pending route.
+#[derive(Debug)]
+pub enum HandshakeTlsDispatchError {
+    /// Invalid or truncated UDP framing, before packet protection was opened.
+    Framing(V1PacketError),
+    /// Protection or CRYPTO/TLS processing failed; fatal TLS errors require retirement.
+    Continue(PendingInitialTlsError),
+}
+
+impl fmt::Display for HandshakeTlsDispatchError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Framing(error) => fmt::Display::fmt(error, out),
+            Self::Continue(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeTlsDispatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Framing(error) => error,
+            Self::Continue(error) => error,
         })
     }
 }
@@ -187,6 +247,56 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
             self.prune_issued_initials(now, issued, is_current)
         };
         (expired, pruned)
+    }
+
+    /// Receive a Handshake sent to the pending owner's issued CID. Check packet
+    /// kind, exact path and the original deadline before asking the driver for
+    /// the live generation's Handshake space. A miss cannot admit a new attempt.
+    /// The selector must reject stale generations, and may deny unready spaces.
+    /// This method does not validate path migration or promote a completed route.
+    pub fn receive_issued_handshake_tls<
+        'packet,
+        'space,
+        const WIDTH: usize,
+        G,
+        H: ReceiveWindowStorage + 'space,
+        const ACKS: usize,
+    >(
+        &mut self,
+        issued: &LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        datagram: &'packet mut [u8],
+        metadata: InitialDatagram,
+        select: impl FnOnce(&T, &G) -> Option<HandshakeReceive<'space, H, ACKS>>,
+    ) -> Result<HandshakeTlsDatagram<'packet>, HandshakeTlsDispatchError> {
+        let routed = route_existing_v1_long(issued, datagram, metadata.truncated)
+            .map_err(HandshakeTlsDispatchError::Framing)?;
+        let Some(routed) = routed.filter(|routed| {
+            routed.route.path == metadata.path && routed.packet.kind() == V1PacketKind::Handshake
+        }) else {
+            return Ok(HandshakeTlsDatagram::Refused);
+        };
+        let hint = routed.route;
+        let owner = match self.lookup_mut(hint.path, &hint.original_id[..hint.len], metadata.now) {
+            OriginalInitialRoute::Missing => return Ok(HandshakeTlsDatagram::Refused),
+            OriginalInitialRoute::Expired => return Ok(HandshakeTlsDatagram::Expired),
+            OriginalInitialRoute::Pending(owner) => owner.context_mut(),
+        };
+        if owner.tls().is_none() {
+            return Err(HandshakeTlsDispatchError::Continue(
+                PendingInitialTlsError::Failed,
+            ));
+        }
+        let Some(space) = select(owner.context(), &hint.generation) else {
+            return Ok(HandshakeTlsDatagram::Refused);
+        };
+        let (packet, delivered) = owner
+            .receive_handshake(routed.packet, space.keys, space.history, space.crypto)
+            .map_err(HandshakeTlsDispatchError::Continue)?;
+        Ok(HandshakeTlsDatagram::Received(ReceivedHandshakeTls {
+            packet,
+            remaining: routed.remaining,
+            delivered,
+        }))
     }
 
     /// Receive an Initial sent to a server-issued CID on its original path.

@@ -18,14 +18,15 @@ pub use initial::{
     open_first_client_initial,
 };
 pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+pub use initial::{
+    HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError, InitialTlsConfig,
+    InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes, PendingIssuedInitial,
+    ReceivedHandshakeTls, ReceivedInitialTls,
+};
 pub use initial::{
     InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,
     PromoteInitialRouteError, RegisterInitialRouteError, TakeInitialRouteError,
-};
-#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
-pub use initial::{
-    InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
-    PendingIssuedInitial, ReceivedInitialTls,
 };
 
 pub use crate::packet::short::{

@@ -768,6 +768,84 @@ pub(super) async fn pending_initial_roundtrip(
         let mut bitmap = [0; 512];
         let mut receive = RustlsCryptoReceive::handshake(&mut data, &mut bitmap).unwrap();
         let mut history = AckHistory::<8>::new();
+        use quic_lattice_platform::routing::{
+            HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError,
+        };
+        let empty = LocalConnectionIds::new(0).unwrap();
+        for (path_override, stamp, have_route, expected) in [
+            (
+                InitialPath {
+                    local: path.local,
+                    peer: path.local,
+                },
+                now,
+                true,
+                "refused",
+            ),
+            (path, expires, true, "expired"),
+            (path, now, false, "refused"),
+        ] {
+            let mut wire = datagram;
+            let result = routes
+                .receive_issued_handshake_tls(
+                    if have_route { &issued } else { &empty },
+                    &mut wire[..len],
+                    InitialDatagram {
+                        path: path_override,
+                        now: stamp,
+                        truncated: false,
+                    },
+                    |_, _| -> Option<HandshakeReceive<'_, (&mut [u8], &mut [u8]), 8>> {
+                        panic!("inadmissible datagram must not request keys or buffers")
+                    },
+                )
+                .unwrap();
+            assert!(matches!(
+                (expected, result),
+                ("expired", HandshakeTlsDatagram::Expired)
+                    | ("refused", HandshakeTlsDatagram::Refused)
+            ));
+            assert_eq!(wire[..len], datagram[..len]);
+        }
+        let mut truncated = datagram;
+        assert!(matches!(
+            routes.receive_issued_handshake_tls(
+                &issued,
+                &mut truncated[..len],
+                InitialDatagram {
+                    path,
+                    now,
+                    truncated: true
+                },
+                |_, _| -> Option<HandshakeReceive<'_, (&mut [u8], &mut [u8]), 8>> {
+                    panic!("truncated datagram must not request keys")
+                },
+            ),
+            Err(HandshakeTlsDispatchError::Framing(_))
+        ));
+        assert_eq!(truncated[..len], datagram[..len]);
+
+        let mut stale = datagram;
+        assert!(matches!(
+            routes
+                .receive_issued_handshake_tls(
+                    &issued,
+                    &mut stale[..len],
+                    InitialDatagram {
+                        path,
+                        now,
+                        truncated: false
+                    },
+                    |owner, hint| -> Option<HandshakeReceive<'_, (&mut [u8], &mut [u8]), 8>> {
+                        assert_eq!((*owner, *hint), (FIXTURE_GENERATION, FIXTURE_GENERATION));
+                        None
+                    },
+                )
+                .unwrap(),
+            HandshakeTlsDatagram::Refused
+        ));
+        assert_eq!(stale[..len], datagram[..len]);
+
         for (wrong_space, tamper, expected_delivered) in [
             (true, false, 0),
             (false, true, 0),
@@ -783,45 +861,59 @@ pub(super) async fn pending_initial_roundtrip(
             let base = buf.as_ptr();
             let meta = rx.recv_from(&mut buf).await.unwrap();
             assert_eq!(meta.peer, path.peer);
-            let routed = route_existing_v1_long(&issued, &mut buf[..meta.len], meta.truncated)
-                .unwrap()
-                .unwrap();
-            assert_eq!(routed.route.generation(), &FIXTURE_GENERATION);
-            assert!(routed.remaining.is_empty());
-            let OriginalInitialRoute::Pending(pending) =
-                routes.lookup_mut(path, ORIGINAL_DCID, now)
+            let result = routes.receive_issued_handshake_tls(
+                &issued,
+                &mut buf[..meta.len],
+                InitialDatagram {
+                    path,
+                    now,
+                    truncated: meta.truncated,
+                },
+                |owner, hint| {
+                    same_generation(owner, hint).then_some(HandshakeReceive {
+                        keys: &server_handshake,
+                        history: &mut history,
+                        crypto: if wrong_space {
+                            &mut server.initial.receive
+                        } else {
+                            &mut receive
+                        },
+                    })
+                },
+            );
+            let OriginalInitialRoute::Pending(pending) = routes.lookup(path, ORIGINAL_DCID, now)
             else {
                 panic!("Handshake uses the same original owner");
             };
-            let state = pending.context_mut();
+            let state = pending.context();
             if wrong_space {
                 assert!(matches!(
-                    state.receive_handshake(
-                        routed.packet,
-                        &server_handshake,
-                        &mut history,
-                        &mut server.initial.receive,
-                    ),
-                    Err(PendingInitialTlsError::WrongSpace)
+                    result,
+                    Err(HandshakeTlsDispatchError::Continue(
+                        PendingInitialTlsError::WrongSpace
+                    ))
                 ));
                 assert_eq!(buf[..len], datagram[..len]);
                 assert!(history.ranges().is_empty());
                 assert!(state.tls().unwrap().is_handshaking());
                 continue;
             }
-            let result = state.receive_handshake(
-                routed.packet,
-                &server_handshake,
-                &mut history,
-                &mut receive,
-            );
             if tamper {
-                assert!(matches!(result, Err(PendingInitialTlsError::Packet(_))));
+                assert!(matches!(
+                    result,
+                    Err(HandshakeTlsDispatchError::Continue(
+                        PendingInitialTlsError::Packet(_)
+                    ))
+                ));
                 assert!(history.ranges().is_empty());
                 assert!(state.tls().unwrap().is_handshaking());
                 continue;
             }
-            let (packet, delivered) = result.unwrap();
+            let HandshakeTlsDatagram::Received(received) = result.unwrap() else {
+                panic!("known issued CID");
+            };
+            assert!(received.remaining.is_empty());
+            let (packet, delivered) = (received.packet, received.delivered);
             assert_eq!(delivered, expected_delivered);
             if let ReceivedLongPacket::New(plain) = packet {
                 assert_eq!(plain.header().as_ptr(), base);
