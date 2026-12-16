@@ -21,7 +21,7 @@ use rcgen::{CertifiedKey, generate_simple_self_signed};
 use std::sync::Arc;
 use tls_lattice::rustls::{
     ClientConfig, RootCertStore, RustlsClient, RustlsServer, ServerConfig, crypto, pki_types,
-    quic::{Connection, KeyChange, Keys, Side, Space, v1_initial_keys},
+    quic::{Connection, KeyChange, Keys, Side, v1_initial_keys},
 };
 use transport_lattice::platform::UdpSocket;
 
@@ -424,6 +424,79 @@ pub(super) async fn flight(
     progressed
 }
 
+async fn receive_server_flight(
+    from: &impl UdpSocket,
+    to: &impl UdpSocket,
+    kind: V1PacketKind,
+    send: &Keys,
+    receive: &Keys,
+    crypto: &[u8],
+    tls: &mut Connection,
+) {
+    use quic_lattice_model::PacketNumbers;
+    use quic_lattice_platform::packet::{V1LongPacketMut, seal_crypto_v1_long};
+
+    let peer = to.local_addr().unwrap();
+    let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
+    let mut ack = AckHistory::<8>::new();
+    let mut numbers = PacketNumbers::new();
+    let mut data = [0; 4096];
+    let mut bitmap = [0; 512];
+    let mut window = match kind {
+        V1PacketKind::Initial => RustlsCryptoReceive::initial(&mut data, &mut bitmap),
+        V1PacketKind::Handshake => RustlsCryptoReceive::handshake(&mut data, &mut bitmap),
+        V1PacketKind::ZeroRtt => unreachable!(),
+    }
+    .unwrap();
+    let block = crypto.len().div_ceil(2).clamp(1, 950);
+    let mut total = 0;
+    for (index, chunk) in crypto.chunks(block).enumerate().rev() {
+        let offset = VarInt::new((index * block) as u64).unwrap();
+        let mut bytes = [0x5a; 1200];
+        let packet = seal_crypto_v1_long(
+            &prefix,
+            PacketNumberWidth::Two,
+            offset,
+            chunk,
+            &mut numbers,
+            &mut bytes,
+            &RustlsPacketSealer(&send.local),
+        )
+        .unwrap();
+        if kind == V1PacketKind::Initial {
+            assert_eq!(packet.bytes.len(), 1200);
+        }
+        let expected = packet.number;
+        from.send_to(packet.bytes, peer).await.unwrap();
+        let mut input = [0; 1200];
+        let base = input.as_ptr();
+        let incoming = to.recv_from(&mut input).await.unwrap();
+        assert_eq!(incoming.peer, from.local_addr().unwrap());
+        assert!(!incoming.truncated);
+        let (Some(packet), remaining) =
+            V1LongPacketMut::split_for_destination(&mut input[..incoming.len], CLIENT_CID).unwrap()
+        else {
+            panic!("issued client destination")
+        };
+        assert_eq!(packet.kind(), kind);
+        assert!(remaining.is_empty());
+        let ReceivedLongPacket::New(plain) = packet
+            .receive(&mut ack, &RustlsPacketOpener(&receive.remote))
+            .unwrap()
+        else {
+            panic!("fresh packet number in its own space");
+        };
+        assert_eq!(plain.number(), expected);
+        assert_eq!(plain.header().as_ptr(), base);
+        let delivered = window.feed(&plain, tls).unwrap();
+        if index != 0 {
+            assert_eq!(delivered, 0);
+        }
+        total += delivered;
+    }
+    assert_eq!(total, crypto.len());
+}
+
 pub(super) async fn pending_initial_roundtrip(
     tx: &impl UdpSocket,
     rx: &impl UdpSocket,
@@ -730,16 +803,35 @@ pub(super) async fn pending_initial_roundtrip(
             keys
         };
         let tls = client.tls.as_mut().unwrap();
-        tls.read_hs_in_space(&initial_flight, Space::Initial)
-            .unwrap();
+        let OriginalInitialRoute::Pending(pending) = routes.lookup(path, ORIGINAL_DCID, now) else {
+            panic!("registered server");
+        };
+        receive_server_flight(
+            rx,
+            tx,
+            V1PacketKind::Initial,
+            pending.context().keys(),
+            client.initial.keys.as_ref().unwrap(),
+            &initial_flight,
+            tls,
+        )
+        .await;
         let Some(KeyChange::Handshake {
             keys: client_handshake,
         }) = tls.write_hs(&mut Vec::new())
         else {
             panic!("client authenticates the server Initial flight");
         };
-        tls.read_hs_in_space(&handshake_flight, Space::Handshake)
-            .unwrap();
+        receive_server_flight(
+            rx,
+            tx,
+            V1PacketKind::Handshake,
+            &server_handshake,
+            &client_handshake,
+            &handshake_flight,
+            tls,
+        )
+        .await;
         let mut finished = Vec::new();
         assert!(matches!(
             tls.write_hs(&mut finished),

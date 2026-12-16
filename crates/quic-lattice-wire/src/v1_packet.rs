@@ -45,6 +45,11 @@ impl<'a> V1LongPrefix<'a> {
         })
     }
 
+    /// The packet kind, independent of packet-number width or protection.
+    pub const fn kind(&self) -> V1PacketKind {
+        self.kind
+    }
+
     /// Measures the cleartext prefix before the packet number. The protected
     /// size includes the number, ciphertext, and tag, as in RFC 9000 §17.2.
     pub fn encoded_len(

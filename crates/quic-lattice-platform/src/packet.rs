@@ -10,6 +10,9 @@ mod crypto_receive;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use crypto_receive::{BufferedRustlsCryptoReceive, CryptoReceiveError, RustlsCryptoReceive};
 
+mod crypto_send;
+pub use crypto_send::{CryptoLongPacketError, SealedCryptoLong, seal_crypto_v1_long};
+
 pub(crate) mod short;
 pub use short::{
     AckPacketError, OpenShortPacketError, OpenedShortPacket, OwnedPeerClose, OwnedShortAdmission,
