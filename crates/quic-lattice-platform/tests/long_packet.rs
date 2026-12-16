@@ -410,3 +410,73 @@ fn routed_long_prefix_keeps_one_exact_id_for_the_rest_of_the_datagram() {
     assert_eq!(history.ranges().len(), 2);
     assert_eq!(&bytes[first..alias], &original[first..alias]);
 }
+
+#[test]
+fn first_client_initial_opens_inline_only_after_policy_allows_it() {
+    use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
+    use quic_lattice_platform::packet::{RustlsPacketSealer, seal_v1_long};
+    use quic_lattice_platform::routing::{OpenClientInitialError, open_first_client_initial};
+    use quic_lattice_wire::{V1LongPrefix, V1PacketRef};
+
+    #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
+    let provider = crypto::ring::default_provider();
+    #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+    let provider = crypto::aws_lc_rs::default_provider();
+
+    let dcid = b"test-dcid";
+    let client_keys = v1_initial_keys(&provider, dcid, Side::Client).unwrap();
+    let prefix = V1LongPrefix::new(V1PacketKind::Initial, dcid, b"test-scid", b"token").unwrap();
+    let mut original = [0; V1_MIN_DATAGRAM_BYTES];
+    let len = seal_v1_long(
+        &prefix,
+        PacketNumber::new(37).unwrap(),
+        PacketNumberWidth::Two,
+        &[1; 32],
+        &mut original,
+        &RustlsPacketSealer(&client_keys.local),
+    )
+    .unwrap();
+    original[len..].fill(0xa5);
+    let mut datagram = original;
+    let mut no_suites = provider.clone();
+    no_suites.cipher_suites.clear();
+    assert!(
+        open_first_client_initial(&mut datagram, false, &no_suites, |_| None::<()>)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(datagram, original);
+    assert!(matches!(
+        open_first_client_initial(&mut datagram, false, &no_suites, |_| Some(())),
+        Err(OpenClientInitialError::Keys(_))
+    ));
+    assert_eq!(datagram, original);
+
+    let allow = |header: V1PacketRef<'_>| {
+        assert_eq!(header.destination_id(), dcid);
+        assert_eq!(header.source_id(), b"test-scid");
+        assert_eq!(header.initial_token(), Some(&b"token"[..]));
+        Some(17)
+    };
+    datagram[len - 1] ^= 1;
+    assert!(matches!(
+        open_first_client_initial(&mut datagram, false, &provider, allow),
+        Err(OpenClientInitialError::Packet(
+            OpenLongPacketError::Protection(_)
+        ))
+    ));
+    assert_eq!(datagram[len..], original[len..]);
+
+    datagram = original;
+    let base = datagram.as_ptr();
+    let opened = open_first_client_initial(&mut datagram, false, &provider, allow)
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.context, 17);
+    assert_eq!(opened.packet.number().get(), 37);
+    assert_eq!(opened.packet.header().as_ptr(), base);
+    assert_eq!(opened.packet.payload(), &[1; 32]);
+    assert_eq!(opened.remaining.as_ptr(), base.wrapping_add(len));
+    assert_eq!(opened.remaining, &original[len..]);
+}

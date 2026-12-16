@@ -5,11 +5,11 @@ use std::alloc::Layout;
 use mem_materia::native::{PoolError, SlabPool};
 
 use quic_lattice_model::LocalConnectionIds;
-use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, VarInt};
+use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWidth, VarInt};
 use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer, seal_v1_long,
 };
-use quic_lattice_platform::routing::{route_existing_v1_long, split_first_client_initial};
+use quic_lattice_platform::routing::{open_first_client_initial, route_existing_v1_long};
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use std::sync::Arc;
@@ -82,17 +82,16 @@ pub(super) fn peers<'a>(
         ),
         handshake: Level::new(RustlsCryptoReceive::handshake(ch, chm).unwrap(), None),
         application: None,
+        initial_provider: None,
     };
     let server = Peer {
         tls: server.start_quic_v1(server_params.to_vec()).unwrap(),
         source: SERVER_CID,
         destination: CLIENT_CID,
-        initial: Level::new(
-            RustlsCryptoReceive::initial(si, sim).unwrap(),
-            Some(v1_initial_keys(&crypto, ORIGINAL_DCID, Side::Server).unwrap()),
-        ),
+        initial: Level::new(RustlsCryptoReceive::initial(si, sim).unwrap(), None),
         handshake: Level::new(RustlsCryptoReceive::handshake(sh, shm).unwrap(), None),
         application: None,
+        initial_provider: Some(crypto),
     };
     (client, server)
 }
@@ -124,6 +123,7 @@ pub(super) struct Peer<'a> {
     initial: Level<'a>,
     handshake: Level<'a>,
     pub(super) application: Option<Keys>,
+    initial_provider: Option<Arc<crypto::CryptoProvider>>,
 }
 
 impl Peer<'_> {
@@ -170,7 +170,6 @@ pub(super) async fn flight(
         };
         let prefix = V1LongPrefix::new(kind, from.destination, from.source, &[]).unwrap();
         let sending_keys = &sending.keys.as_ref().unwrap().local;
-        let receiving_keys = &receiving.keys.as_ref().unwrap().remote;
         let reordered = kind == V1PacketKind::Handshake;
         // The AWS-LC ClientHello can exceed one datagram with hybrid key exchange.
         // Initial starts at offset zero; Handshake fragments are sent out of order.
@@ -181,8 +180,16 @@ pub(super) async fn flight(
         };
         let pieces = handshake.len().div_ceil(chunk);
         let pool = SlabPool::new(Layout::from_size_align(1400, 64).unwrap(), 1).unwrap();
-        let mut routes = LocalConnectionIds::<_, 8>::new(1).unwrap();
+        let mut routes = LocalConnectionIds::<_, 8>::new(2).unwrap();
         routes.register(to.source.try_into().unwrap(), ()).unwrap();
+        let original_route = kind == V1PacketKind::Initial
+            && from.source == CLIENT_CID
+            && from.destination == ORIGINAL_DCID;
+        if original_route && receiving.keys.is_some() {
+            routes
+                .register(ORIGINAL_DCID.try_into().unwrap(), ())
+                .unwrap();
+        }
         for sequence in 0..pieces {
             let index = if reordered {
                 pieces - 1 - sequence
@@ -235,33 +242,46 @@ pub(super) async fn flight(
             assert!(!meta.truncated);
             // The fixture knows the original Initial route until the
             // client's destination switches to the server's chosen ID.
-            let (packet, tail) = if kind == V1PacketKind::Initial
-                && from.source == CLIENT_CID
-                && from.destination == ORIGINAL_DCID
-            {
-                let initial =
-                    split_first_client_initial(&mut buffer[..meta.len], meta.truncated, |header| {
-                        assert_eq!(header.destination_id(), ORIGINAL_DCID);
-                        assert_eq!(header.source_id(), CLIENT_CID);
-                        assert_eq!(header.initial_token(), Some(&[][..]));
-                    })
+            let (packet, tail) = if original_route && receiving.keys.is_none() {
+                let initial = open_first_client_initial(
+                    &mut buffer[..meta.len],
+                    meta.truncated,
+                    to.initial_provider.as_ref().unwrap(),
+                    |header| {
+                        (header.destination_id() == ORIGINAL_DCID
+                            && header.source_id() == CLIENT_CID
+                            && header.initial_token() == Some(&[][..]))
+                        .then_some(())
+                    },
+                )
+                .unwrap()
+                .expect("policy admits the fixture client");
+                assert_eq!(
+                    receiving.history.record(initial.packet.number()),
+                    AckAdmission::New
+                );
+                routes
+                    .register(ORIGINAL_DCID.try_into().unwrap(), ())
                     .unwrap();
+                receiving.keys = Some(initial.keys);
                 (initial.packet, initial.remaining)
             } else {
                 let routed =
                     route_existing_v1_long(&routes, &mut buffer[..meta.len], meta.truncated)
                         .unwrap()
                         .expect("datagram for the selected connection");
-                assert_eq!(routed.destination, to.source);
-                (routed.packet, routed.remaining)
+                assert_eq!(routed.destination, from.destination);
+                let opener = RustlsPacketOpener(&receiving.keys.as_ref().unwrap().remote);
+                let ReceivedLongPacket::New(packet) = routed
+                    .packet
+                    .receive(&mut receiving.history, &opener)
+                    .unwrap()
+                else {
+                    panic!("unexpected duplicate")
+                };
+                (packet, routed.remaining)
             };
             assert_eq!(packet.kind(), kind);
-            let ReceivedLongPacket::New(packet) = packet
-                .receive(&mut receiving.history, &RustlsPacketOpener(receiving_keys))
-                .unwrap()
-            else {
-                panic!("unexpected duplicate")
-            };
             assert!(tail.is_empty());
             assert_eq!(packet.header().as_ptr(), base);
             assert!(matches!(pool.try_acquire(), Err(PoolError::Exhausted)));

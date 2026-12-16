@@ -84,6 +84,12 @@ own protection sample before a caller sees the borrowed IDs and token.
 It splits out the original packet and suffix without owning a listener,
 choosing Retry policy, or authenticating the address. Post-Retry attempts use
 a separate policy and must not go through the first-attempt entry point.
+With either selected Rustls provider the server can apply caller policy and
+open the first Initial before committing connection state. The original DCID
+selects Initial keys; successful packet protection does not verify address
+ownership. The result retains both key directions for the eventual session
+and borrows plaintext and suffix from the original receive buffer. Socket
+ownership, Retry, TLS session creation and ACK admission remain with the driver.
 
 ## Protected stream packets
 
