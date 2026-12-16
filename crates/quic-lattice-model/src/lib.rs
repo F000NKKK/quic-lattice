@@ -11,6 +11,8 @@ mod connection_receive;
 pub use connection_receive::{ConnectionReceive, ConnectionReceiveError};
 mod connection_send;
 pub use connection_send::{ConnectionSend, ConnectionSendError, SendReservation};
+mod crypto_retained;
+pub use crypto_retained::RetainedCrypto;
 mod initial_credit;
 pub use initial_credit::InitialCredit;
 mod ack_history;

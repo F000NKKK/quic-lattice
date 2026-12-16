@@ -16,6 +16,8 @@ use super::seal::{
 pub enum CryptoLongPacketError<E> {
     /// CRYPTO is valid here only in Initial and Handshake, never 0-RTT.
     WrongSpace,
+    /// The exact nonempty CRYPTO range is outside the retained TLS output.
+    RetainedRange,
     /// The frame length or offset is not representable.
     Frame(CryptoEncodeError),
     /// This packet-number space cannot send another packet.
@@ -28,6 +30,7 @@ impl<E: fmt::Display> fmt::Display for CryptoLongPacketError<E> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongSpace => out.write_str("QUIC long CRYPTO requires Initial or Handshake"),
+            Self::RetainedRange => out.write_str("QUIC CRYPTO range is not retained"),
             Self::Frame(error) => fmt::Display::fmt(error, out),
             Self::NumberExhausted => out.write_str("QUIC CRYPTO packet numbers exhausted"),
             Self::Seal(error) => fmt::Display::fmt(error, out),

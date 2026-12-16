@@ -2,8 +2,8 @@ use core::{fmt, time::Duration};
 
 use quic_lattice_model::{
     AckEvidence, AckRange, ApplyAckError, LossAssessment, LossThresholds, PacketNumber,
-    PacketNumberWidth, PacketNumbers, PathAmplification, RecordSendError, SentPacket,
-    SentPacketReservation, SentPackets, VarInt,
+    PacketNumberSpace, PacketNumberWidth, PacketNumbers, PathAmplification, RecordSendError,
+    RetainedCrypto, SentPacket, SentPacketReservation, SentPackets, VarInt,
 };
 use quic_lattice_wire::{AckFrameEncoder, FrameError, FrameRef, V1LongPrefix, V1PacketKind};
 
@@ -98,6 +98,36 @@ impl CryptoSendFlight {
             packet,
             ranges: &mut self.ranges,
         })
+    }
+
+    /// Seal original output or a range selected for retransmission directly
+    /// from this space's retained TLS bytes. A missing range or wrong space
+    /// fails before consuming a packet number, buffer, or path allowance.
+    /// The driver's per-connection owner must supply its own retained output.
+    pub fn seal_retained<'packet, 'state, P: LongPacketSealing>(
+        &'state mut self,
+        prefix: &V1LongPrefix<'_>,
+        width: PacketNumberWidth,
+        (retained, offset, len): (&RetainedCrypto<'_>, VarInt, usize),
+        state: (&mut PacketNumbers, &'state mut PathAmplification),
+        sent_at: Duration,
+        output: (&'packet mut [u8], &P),
+    ) -> Result<RecoverableCryptoLong<'packet, 'state>, TrackedCryptoLongError<P::Error>> {
+        if !matches!(
+            (self.space, retained.space()),
+            (V1PacketKind::Initial, PacketNumberSpace::Initial)
+                | (V1PacketKind::Handshake, PacketNumberSpace::Handshake)
+        ) {
+            return Err(TrackedCryptoLongError::Packet(
+                CryptoLongPacketError::WrongSpace,
+            ));
+        }
+        let bytes = retained
+            .range(offset, len)
+            .ok_or(TrackedCryptoLongError::Packet(
+                CryptoLongPacketError::RetainedRange,
+            ))?;
+        self.seal(prefix, width, (offset, bytes), state, sent_at, output)
     }
 
     /// Prepare a protected ACK in this same bounded Handshake send history.
@@ -368,6 +398,75 @@ mod tests {
     }
 
     #[test]
+    fn retained_ranges_refuse_the_wrong_space_and_missing_bytes_before_admission() {
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
+        let same = RetainedCrypto::new(
+            PacketNumberSpace::Initial,
+            VarInt::new(50).unwrap(),
+            b"abcdef",
+        )
+        .unwrap();
+        let other = RetainedCrypto::new(
+            PacketNumberSpace::Handshake,
+            VarInt::new(50).unwrap(),
+            b"uvwxyz",
+        )
+        .unwrap();
+        let mut flight = CryptoSendFlight::initial(1, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut budget = PathAmplification::unvalidated();
+        budget.receive_attributed(800);
+        let credit = budget.remaining();
+        let mut output = [0xA5; 1200];
+        let probe = Probe::default();
+
+        for (retained, offset, len, wrong_space) in [
+            (&other, 50, 1, true),
+            (&same, 49, 1, false),
+            (&same, 53, 4, false),
+            (&same, 50, 0, false),
+        ] {
+            let result = flight.seal_retained(
+                &prefix,
+                PacketNumberWidth::Two,
+                (retained, VarInt::new(offset).unwrap(), len),
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe),
+            );
+            assert!(match result {
+                Err(TrackedCryptoLongError::Packet(CryptoLongPacketError::WrongSpace)) =>
+                    wrong_space,
+                Err(TrackedCryptoLongError::Packet(CryptoLongPacketError::RetainedRange)) =>
+                    !wrong_space,
+                Ok(packet) => {
+                    drop(packet);
+                    false
+                }
+                _ => false,
+            });
+            assert_eq!(output, [0xA5; 1200]);
+            assert_eq!(budget.remaining(), credit);
+            assert_eq!(flight.last_ack_eliciting_send(), None);
+            assert_eq!(probe.0.get(), 0);
+        }
+
+        let sent = flight
+            .seal_retained(
+                &prefix,
+                PacketNumberWidth::Two,
+                (&same, VarInt::new(53).unwrap(), 3),
+                (&mut numbers, &mut budget),
+                Duration::ZERO,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        assert_eq!((sent.number.get(), sent.offset.get(), sent.len), (0, 53, 3));
+        assert_eq!(probe.0.get(), 1);
+    }
+
+    #[test]
     fn preflights_every_ack_and_frame_before_retiring_a_range() {
         let prefix = V1LongPrefix::new(V1PacketKind::Handshake, b"server", b"client", &[]).unwrap();
         let mut flight = CryptoSendFlight::handshake(1, 0);
@@ -612,12 +711,13 @@ mod tests {
         );
         assert_eq!(losses, [(receipts[0], LossAssessment::PacketThreshold)]);
         let first = losses[0].0;
-        let start = first.offset.get() as usize;
+        let retained =
+            RetainedCrypto::new(PacketNumberSpace::Initial, VarInt::ZERO, tls).unwrap();
         let retry = flight
-            .seal(
+            .seal_retained(
                 &prefix,
                 PacketNumberWidth::Two,
-                (first.offset, &tls[start..start + first.len]),
+                (&retained, first.offset, first.len),
                 (&mut numbers, &mut budget),
                 Duration::from_millis(1),
                 (&mut output, &probe),

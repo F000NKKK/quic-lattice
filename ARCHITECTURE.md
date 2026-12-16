@@ -55,6 +55,11 @@ The issued-CID Initial dispatcher can also reconcile the exact outbound
 Initial flight while using the original route’s keys, history, and TLS state.
 It does not create another handshake or extend its original deadline.
 
+The flight can borrow exact retained TLS output for its packet-number space
+and seal it again under a fresh number. Missing bytes or a different space
+are refused before send admission. The driver still owns the TLS storage,
+loss policy and scheduling.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and

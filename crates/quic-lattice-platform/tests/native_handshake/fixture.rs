@@ -452,7 +452,7 @@ async fn receive_server_flight(
         &mut IssuedAckRoute<'_>,
     ),
 ) {
-    use quic_lattice_model::PacketNumbers;
+    use quic_lattice_model::{PacketNumberSpace, PacketNumbers, RetainedCrypto};
     use quic_lattice_platform::packet::{CryptoSendFlight, InitialAckSender, V1LongPacketMut};
     use quic_lattice_wire::AckFrameEncoder;
 
@@ -477,15 +477,21 @@ async fn receive_server_flight(
         V1PacketKind::Handshake => CryptoSendFlight::handshake(packets, 0),
         V1PacketKind::ZeroRtt => unreachable!(),
     };
+    let space = match kind {
+        V1PacketKind::Initial => PacketNumberSpace::Initial,
+        V1PacketKind::Handshake => PacketNumberSpace::Handshake,
+        V1PacketKind::ZeroRtt => unreachable!(),
+    };
+    let retained = RetainedCrypto::new(space, VarInt::ZERO, crypto).unwrap();
     let initial_credit = budget.remaining().unwrap();
     for (index, chunk) in crypto.chunks(block).enumerate().rev() {
         let offset = VarInt::new((index * block) as u64).unwrap();
         let mut bytes = [0x5a; 1200];
         let packet = flight
-            .seal(
+            .seal_retained(
                 &prefix,
                 PacketNumberWidth::Two,
-                (offset, chunk),
+                (&retained, offset, chunk.len()),
                 (&mut numbers, budget),
                 Duration::ZERO,
                 (&mut bytes, &RustlsPacketSealer(&send.local)),
