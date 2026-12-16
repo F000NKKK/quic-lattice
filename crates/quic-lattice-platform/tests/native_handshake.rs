@@ -519,6 +519,11 @@ fn pending_route_advances_authenticated_handshake_on_issued_cid() {
 }
 
 #[test]
+fn pending_route_recovers_with_pto_without_receiving_an_initial_ack() {
+    exercise_pending_route(fixture::PendingRouteCase::Probe);
+}
+
+#[test]
 fn pending_route_fails_without_exposing_oversized_tls_output() {
     exercise_pending_route(fixture::PendingRouteCase::OutputBudget);
 }

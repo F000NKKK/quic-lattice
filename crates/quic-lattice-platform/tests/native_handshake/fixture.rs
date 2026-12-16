@@ -452,8 +452,12 @@ async fn receive_server_flight(
         &mut FlightAckPeer,
         &mut IssuedAckRoute<'_>,
     ),
+    probe_without_ack: bool,
 ) {
-    use quic_lattice_model::{LossAssessment, LossThresholds, PacketNumberSpace, PacketNumbers};
+    use quic_lattice_model::{
+        LossAssessment, LossThresholds, PacketNumberSpace, PacketNumbers, ProbePhase,
+        RecoveryAction, RecoveryTimers, RttEstimator,
+    };
     use quic_lattice_platform::packet::{
         CryptoLongPacketError, CryptoSendFlight, TrackedCryptoLongError,
     };
@@ -481,7 +485,9 @@ async fn receive_server_flight(
     let mut sent_bytes = 0;
     let packets = crypto_len.div_ceil(block);
     let mut flight = match kind {
-        V1PacketKind::Initial => CryptoSendFlight::initial(packets, 1),
+        V1PacketKind::Initial => {
+            CryptoSendFlight::initial(packets + usize::from(probe_without_ack), 1)
+        }
         V1PacketKind::Handshake => CryptoSendFlight::handshake(packets, 0),
         V1PacketKind::ZeroRtt => unreachable!(),
     };
@@ -619,36 +625,72 @@ async fn receive_server_flight(
     }
     assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
     if let Some(first) = skipped {
-        assert_eq!(
-            relay_flight_ack(
-                from,
-                to,
-                kind,
-                receive,
-                &ack,
-                (&mut flight, budget, reply, route_ack),
-                &mut |range| assert!(flight_bytes.record_ack(PacketNumberSpace::Initial, range)),
-            )
-            .await,
-            crypto_len - first.len
-        );
-        assert!(!flight_bytes.is_reclaimable());
-        let mut lost = None;
         let rtt = Duration::from_millis(8);
-        let retry_at = Duration::from_millis(9);
-        assert!(
-            flight
-                .detect_losses(
-                    retry_at,
-                    LossThresholds::from_rtt(rtt, rtt, rtt),
-                    |receipt, cause| {
-                        assert_eq!(cause, LossAssessment::TimeThreshold);
-                        assert!(lost.replace(receipt).is_none());
-                    }
+        let (lost, retry_at) = if probe_without_ack {
+            let timers = RecoveryTimers {
+                initial: flight.space_timers(None),
+                ..RecoveryTimers::default()
+            };
+            let deadline = timers
+                .next_deadline(
+                    Duration::ZERO,
+                    &RttEstimator::new(rtt),
+                    rtt,
+                    ProbePhase::Handshake,
+                    0,
                 )
-                .is_none()
-        );
-        let lost = lost.expect("authenticated ACK made the first range eligible");
+                .unwrap();
+            assert_eq!(deadline.action, RecoveryAction::Probe);
+            assert!(
+                flight
+                    .due_probe_range(deadline, deadline.at - Duration::from_millis(1), |_| true)
+                    .is_none()
+            );
+            let probe = flight
+                .due_probe_range(deadline, deadline.at, |range| {
+                    flight_bytes
+                        .retained()
+                        .range(range.offset, range.len)
+                        .is_some()
+                })
+                .unwrap();
+            (probe, deadline.at)
+        } else {
+            assert_eq!(
+                relay_flight_ack(
+                    from,
+                    to,
+                    kind,
+                    receive,
+                    &ack,
+                    (&mut flight, budget, reply, route_ack),
+                    &mut |range| assert!(
+                        flight_bytes.record_ack(PacketNumberSpace::Initial, range)
+                    ),
+                )
+                .await,
+                crypto_len - first.len
+            );
+            assert!(!flight_bytes.is_reclaimable());
+            let mut lost = None;
+            let retry_at = Duration::from_millis(9);
+            assert!(
+                flight
+                    .detect_losses(
+                        retry_at,
+                        LossThresholds::from_rtt(rtt, rtt, rtt),
+                        |receipt, cause| {
+                            assert_eq!(cause, LossAssessment::TimeThreshold);
+                            assert!(lost.replace(receipt).is_none());
+                        }
+                    )
+                    .is_none()
+            );
+            (
+                lost.expect("authenticated ACK made the first range eligible"),
+                retry_at,
+            )
+        };
         assert_eq!(lost, first);
         assert!(!flight_bytes.is_reclaimable());
         let credit_before_retry = budget.remaining().unwrap();
@@ -692,9 +734,25 @@ async fn receive_server_flight(
                 &mut |range| assert!(flight_bytes.record_ack(PacketNumberSpace::Initial, range)),
             )
             .await,
-            first.len
+            if probe_without_ack {
+                crypto_len
+            } else {
+                first.len
+            }
         );
         assert!(flight_bytes.is_reclaimable());
+        if probe_without_ack {
+            let mut original_retired = false;
+            flight.detect_losses(
+                retry_at,
+                LossThresholds::from_rtt(rtt, rtt, rtt),
+                |range, _| {
+                    assert_eq!(range, first);
+                    original_retired = true;
+                },
+            );
+            assert!(original_retired);
+        }
     } else {
         assert_eq!(
             relay_flight_ack(
@@ -816,6 +874,7 @@ async fn relay_flight_ack(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PendingRouteCase {
     Complete,
+    Probe,
     FrameRefusal,
     OutputBudget,
 }
@@ -1105,7 +1164,7 @@ pub(super) async fn pending_initial_roundtrip(
         storage_pool.try_acquire(),
         Err(PoolError::Exhausted)
     ));
-    if case == PendingRouteCase::Complete {
+    if matches!(case, PendingRouteCase::Complete | PendingRouteCase::Probe) {
         use quic_lattice_model::PacketNumberSpace;
         use quic_lattice_platform::routing::{LongTlsQueueProgress, PendingLongTlsQueue};
         use std::num::NonZeroUsize;
@@ -1254,6 +1313,7 @@ pub(super) async fn pending_initial_roundtrip(
                 client.initial.keys.as_ref().unwrap(),
                 output.next_batch(PacketNumberSpace::Initial).unwrap(),
                 (tls, &mut budget, &mut initial_ack_client, &mut route_ack),
+                case == PendingRouteCase::Probe,
             )
             .await;
         }
@@ -1413,6 +1473,7 @@ pub(super) async fn pending_initial_roundtrip(
             &client_handshake,
             handshake_flight,
             (tls, &mut budget, &mut ack_client, &mut route_ack),
+            false,
         )
         .await;
         let mut finished = Vec::new();
@@ -1610,7 +1671,10 @@ pub(super) async fn pending_initial_roundtrip(
                     largest: 1
                 }]
             );
-            assert_eq!(state.history().ranges()[0].largest, count as u64 + 1);
+            assert_eq!(
+                state.history().ranges()[0].largest,
+                count as u64 + u64::from(case != PendingRouteCase::Probe)
+            );
         }
         let mut live = LocalConnectionIds::new(1).unwrap();
         routes

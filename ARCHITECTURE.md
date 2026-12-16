@@ -78,6 +78,9 @@ The endpoint driver can hold one bounded output queue per route generation.
 A full queue leaves TLS untouched, and an acknowledged batch frees its
 slot only after the driver has taken the key transition. A queue does not
 choose retransmission deadlines or send datagrams.
+For a due probe timeout, the long-packet flight can select a still-retained
+CRYPTO range without first declaring the original packet lost. The probe
+uses a new packet number and needs a free journal slot and path allowance.
 
 The route feeds authenticated ACK callbacks into its batch. Only distinct
 submitted bytes count toward release, including out-of-order ACKs and

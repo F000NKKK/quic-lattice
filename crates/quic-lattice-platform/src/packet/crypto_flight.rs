@@ -3,7 +3,8 @@ use core::{fmt, time::Duration};
 use quic_lattice_model::{
     AckEvidence, AckRange, ApplyAckError, LossAssessment, LossThresholds, PacketNumber,
     PacketNumberSpace, PacketNumberWidth, PacketNumbers, PathAmplification, RecordSendError,
-    RetainedCrypto, SentPacket, SentPacketReservation, SentPackets, VarInt,
+    RecoveryAction, RecoveryDeadline, RetainedCrypto, SentPacket, SentPacketReservation,
+    SentPackets, SpaceTimers, VarInt,
 };
 use quic_lattice_wire::{AckFrameEncoder, FrameError, FrameRef, V1LongPrefix, V1PacketKind};
 
@@ -194,6 +195,38 @@ impl CryptoSendFlight {
     /// Timestamp anchor for the space's outstanding ACK-eliciting sends.
     pub const fn last_ack_eliciting_send(&self) -> Option<Duration> {
         self.sent.last_ack_eliciting_send()
+    }
+
+    /// Read the timer inputs for this flight using its latest loss assessment.
+    pub const fn space_timers(&self, loss_at: Option<Duration>) -> SpaceTimers {
+        SpaceTimers::from_journal(&self.sent, loss_at)
+    }
+
+    /// Choose the oldest still-needed CRYPTO range for a due PTO in this flight.
+    ///
+    /// Pass the driver's current deadline and a filter that checks this
+    /// route's retained, unacknowledged bytes. This does not mark loss,
+    /// allocate a packet number, or reserve path allowance. The journal must
+    /// have room for the original and the probe concurrently. Advance shared
+    /// PTO backoff only once the socket has accepted the probe.
+    pub fn due_probe_range(
+        &self,
+        deadline: RecoveryDeadline,
+        now: Duration,
+        mut eligible: impl FnMut(SentCryptoLong) -> bool,
+    ) -> Option<SentCryptoLong> {
+        if deadline.action != RecoveryAction::Probe
+            || now < deadline.at
+            || !matches!(
+                (self.space, deadline.space),
+                (V1PacketKind::Initial, PacketNumberSpace::Initial)
+                    | (V1PacketKind::Handshake, PacketNumberSpace::Handshake)
+            )
+            || !self.sent.can_record_in_flight()
+        {
+            return None;
+        }
+        self.ranges.iter().copied().find(|&range| eligible(range))
     }
 
     /// Apply authenticated ACK ranges from this space, reporting only newly
@@ -664,6 +697,114 @@ mod tests {
     }
 
     #[test]
+    fn pto_selects_a_live_crypto_range_without_retiring_it_or_declaring_loss() {
+        use quic_lattice_model::{ProbePhase, RecoveryTimers, RttEstimator};
+        let prefix = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
+        let mut flight = CryptoSendFlight::initial(2, 0);
+        let mut numbers = PacketNumbers::new();
+        let mut path = PathAmplification::unvalidated();
+        path.receive_attributed(1200);
+        let mut output = [0; 1200];
+        let probe = Probe::default();
+        let first = flight
+            .seal(
+                &prefix,
+                PacketNumberWidth::Two,
+                (VarInt::ZERO, b"abc"),
+                (&mut numbers, &mut path),
+                Duration::ZERO,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        let timers = RecoveryTimers {
+            initial: flight.space_timers(None),
+            ..RecoveryTimers::default()
+        };
+        let deadline = timers
+            .next_deadline(
+                Duration::ZERO,
+                &RttEstimator::new(Duration::from_millis(8)),
+                Duration::from_millis(1),
+                ProbePhase::Handshake,
+                0,
+            )
+            .unwrap();
+        assert_eq!(deadline.action, RecoveryAction::Probe);
+        assert!(
+            flight
+                .due_probe_range(
+                    deadline,
+                    deadline.at - Duration::from_millis(1),
+                    |_| panic!("early")
+                )
+                .is_none()
+        );
+        assert!(
+            flight
+                .due_probe_range(
+                    quic_lattice_model::RecoveryDeadline {
+                        space: PacketNumberSpace::Handshake,
+                        ..deadline
+                    },
+                    deadline.at,
+                    |_| panic!("wrong space")
+                )
+                .is_none()
+        );
+        assert!(
+            flight
+                .due_probe_range(
+                    quic_lattice_model::RecoveryDeadline {
+                        action: RecoveryAction::DetectLoss,
+                        ..deadline
+                    },
+                    deadline.at,
+                    |_| panic!("loss deadline")
+                )
+                .is_none()
+        );
+        assert!(
+            flight
+                .due_probe_range(deadline, deadline.at, |_| false)
+                .is_none()
+        );
+        assert_eq!(
+            flight.due_probe_range(deadline, deadline.at, |_| true),
+            Some(first)
+        );
+        assert_eq!(flight.ranges, [first]);
+
+        let retry = flight
+            .seal(
+                &prefix,
+                PacketNumberWidth::Two,
+                (first.offset, b"abc"),
+                (&mut numbers, &mut path),
+                deadline.at,
+                (&mut output, &probe),
+            )
+            .unwrap()
+            .commit();
+        assert_eq!(retry.number.get(), first.number.get() + 1);
+        assert!(
+            flight
+                .due_probe_range(deadline, deadline.at, |_| panic!("no room"))
+                .is_none()
+        );
+        assert_eq!(flight.ranges, [first, retry]);
+        flight
+            .apply_ack([ack(1, 1)].into_iter(), |range| assert_eq!(range, retry))
+            .unwrap();
+        assert!(
+            flight
+                .due_probe_range(deadline, deadline.at, |_| false)
+                .is_none()
+        );
+        assert_eq!(flight.ranges, [first]);
+    }
+
+    #[test]
     fn reports_exact_noncontiguous_ranges_and_retries_with_a_fresh_number() {
         let prefix = V1LongPrefix::new(V1PacketKind::Initial, b"server", b"client", &[]).unwrap();
         let mut flight = CryptoSendFlight::initial(4, 0);
@@ -711,8 +852,7 @@ mod tests {
         );
         assert_eq!(losses, [(receipts[0], LossAssessment::PacketThreshold)]);
         let first = losses[0].0;
-        let retained =
-            RetainedCrypto::new(PacketNumberSpace::Initial, VarInt::ZERO, tls).unwrap();
+        let retained = RetainedCrypto::new(PacketNumberSpace::Initial, VarInt::ZERO, tls).unwrap();
         let retry = flight
             .seal_retained(
                 &prefix,
