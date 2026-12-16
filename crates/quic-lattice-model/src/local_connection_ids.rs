@@ -89,6 +89,14 @@ impl<T, const WIDTH: usize> LocalConnectionIds<T, WIDTH> {
         self.routes.get_key_value(key)
     }
 
+    /// Reclaims routes during bounded owner maintenance, not packet lookup.
+    /// Slots are reusable immediately; values that fail the predicate are dropped.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) -> usize {
+        let before = self.routes.len();
+        self.routes.retain(|_, route| keep(route));
+        before - self.routes.len()
+    }
+
     /// Removes an ID only if it still maps to the expected route handle.
     /// The driver should use handles that distinguish connection generations.
     pub fn retire(&mut self, id: &[u8; WIDTH], expected: &T) -> bool

@@ -725,6 +725,17 @@ pub(super) async fn pending_initial_roundtrip(
         storage_pool.try_acquire(),
         Err(PoolError::Exhausted)
     ));
+    let fresh_hint = issued.lookup(&issued_id).unwrap().clone();
+    assert_eq!(
+        routes.prune_issued_initials(now, &mut issued, |owner, hint| owner == hint),
+        0
+    );
+    assert_eq!(
+        routes.prune_issued_initials(now, &mut issued, |owner, hint| *owner + 1 == *hint),
+        1,
+        "an alias must not survive reuse of the original path and CID with a new generation"
+    );
+    issued.register(issued_id, fresh_hint.clone()).unwrap();
     // A verified, illegal frame fails this session rather than becoming
     // normal packet loss. Even a formerly valid packet cannot resume it.
     let mut frames = [0; 1200];
@@ -762,11 +773,33 @@ pub(super) async fn pending_initial_roundtrip(
         storage_pool.try_acquire(),
         Err(PoolError::Exhausted)
     ));
-    assert_eq!(routes.evict_expired(expires), 1);
+    assert_eq!(
+        routes.evict_expired_issued(now, &mut issued, |owner, hint| owner == hint),
+        (0, 0)
+    );
     assert!(
-        issued
-            .take_if(&issued_id, |hint| *hint.generation() == FIXTURE_GENERATION)
-            .is_some()
+        issued.lookup(&issued_id).is_some(),
+        "early timer did not scan hints"
+    );
+    assert_eq!(
+        routes.prune_issued_initials(now, &mut issued, same_generation),
+        1
+    );
+    assert!(
+        issued.lookup(&issued_id).is_none(),
+        "fatal TLS hint released before deadline"
+    );
+    // Simulate the timer handling a failure that had no separate maintenance pass.
+    issued.register(issued_id, fresh_hint.clone()).unwrap();
+    assert_eq!(
+        routes.evict_expired_issued(expires, &mut issued, |owner, hint| owner == hint),
+        (1, 1)
+    );
+    assert!(issued.lookup(&issued_id).is_none());
+    issued.register(issued_id, fresh_hint).unwrap();
+    assert_eq!(
+        routes.prune_issued_initials(expires, &mut issued, |owner, hint| owner == hint),
+        1
     );
     let recovered = storage_pool.try_acquire().unwrap();
     assert_eq!(recovered.as_ref().as_ptr(), storage_address);

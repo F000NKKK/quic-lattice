@@ -93,7 +93,8 @@ pub type PendingInitialTlsRoutes<S, T> =
 ///
 /// This is a lookup hint, not a second TLS session or proof of peer identity.
 /// Supply connection generations that cannot repeat while an issued alias
-/// can remain in the index. Retire the hint when its original attempt ends.
+/// can remain in the index. Reclaim hints with the original-route lifecycle
+/// methods rather than keeping them in the live issued index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingIssuedInitial<G> {
     path: InitialPath,
@@ -146,6 +147,46 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
                 generation,
             })
         })
+    }
+
+    /// Reclaim pending issued hints after original routing changes: fatal TLS
+    /// failure, cancellation, or successful promotion to the separate live table.
+    /// Also discard hints whose path and original ID now belong to a newer
+    /// generation. This scans the bounded hint table, never opens packets and
+    /// does not remove original routes or touch the live issued index.
+    pub fn prune_issued_initials<const WIDTH: usize, G>(
+        &self,
+        now: Instant,
+        issued: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        mut is_current: impl FnMut(&T, &G) -> bool,
+    ) -> usize {
+        issued.retain(|hint| {
+            let OriginalInitialRoute::Pending(owner) =
+                self.lookup(hint.path, &hint.original_id[..hint.len], now)
+            else {
+                return false;
+            };
+            let owner = owner.context();
+            owner.tls().is_some() && is_current(owner.context(), &hint.generation)
+        })
+    }
+
+    /// Retire expired original routes and their issued hints together on a
+    /// timer tick. Returns (original routes, pending issued hints) removed.
+    /// No hint scan occurs before the first original route expires.
+    pub fn evict_expired_issued<const WIDTH: usize, G>(
+        &mut self,
+        now: Instant,
+        issued: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        is_current: impl FnMut(&T, &G) -> bool,
+    ) -> (usize, usize) {
+        let expired = self.evict_expired(now);
+        let pruned = if expired == 0 {
+            0
+        } else {
+            self.prune_issued_initials(now, issued, is_current)
+        };
+        (expired, pruned)
     }
 
     /// Receive an Initial sent to a server-issued CID on its original path.
