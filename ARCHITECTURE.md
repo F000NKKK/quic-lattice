@@ -23,6 +23,12 @@ abandoning an unsent reservation does not spend the allowance. The caller
 owns routing, length/attribution, validation, and congestion control. A fresh
 unvalidated address pair never inherits the previous path's allowance.
 
+Standalone Initial/Handshake CRYPTO sends share one layout calculation for
+wire encoding and admission. The complete padded length reserves path credit
+and one ACK-eliciting send record before sealing. Only a confirmed UDP send
+commits both and returns the exact CRYPTO offset/length for recovery. The
+caller retains the TLS output and owns congestion admission and retransmission.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and

@@ -431,10 +431,10 @@ async fn receive_server_flight(
     send: &Keys,
     receive: &Keys,
     crypto: &[u8],
-    tls: &mut Connection,
+    (tls, budget): (&mut Connection, &mut quic_lattice_model::PathAmplification),
 ) {
-    use quic_lattice_model::PacketNumbers;
-    use quic_lattice_platform::packet::{V1LongPacketMut, seal_crypto_v1_long};
+    use quic_lattice_model::{PacketNumbers, SentPackets};
+    use quic_lattice_platform::packet::{V1LongPacketMut, seal_tracked_crypto_v1_long};
 
     let peer = to.local_addr().unwrap();
     let prefix = V1LongPrefix::new(kind, CLIENT_CID, SERVER_CID, &[]).unwrap();
@@ -450,24 +450,31 @@ async fn receive_server_flight(
     .unwrap();
     let block = crypto.len().div_ceil(2).clamp(1, 950);
     let mut total = 0;
+    let mut sent_bytes = 0;
+    let mut journal = SentPackets::with_exact_history(crypto.len().div_ceil(block), 0);
+    let initial_credit = budget.remaining().unwrap();
     for (index, chunk) in crypto.chunks(block).enumerate().rev() {
         let offset = VarInt::new((index * block) as u64).unwrap();
         let mut bytes = [0x5a; 1200];
-        let packet = seal_crypto_v1_long(
+        let packet = seal_tracked_crypto_v1_long(
             &prefix,
             PacketNumberWidth::Two,
-            offset,
-            chunk,
-            &mut numbers,
+            (offset, chunk),
+            (&mut numbers, &mut journal, budget),
+            Duration::ZERO,
             &mut bytes,
             &RustlsPacketSealer(&send.local),
         )
         .unwrap();
         if kind == V1PacketKind::Initial {
-            assert_eq!(packet.bytes.len(), 1200);
+            assert_eq!(packet.as_bytes().len(), 1200);
         }
-        let expected = packet.number;
-        from.send_to(packet.bytes, peer).await.unwrap();
+        let sent_len = packet.as_bytes().len();
+        from.send_to(packet.as_bytes(), peer).await.unwrap();
+        let receipt = packet.commit();
+        assert_eq!((receipt.offset, receipt.len), (offset, chunk.len()));
+        let expected = receipt.number;
+        sent_bytes += sent_len as u64;
         let mut input = [0; 1200];
         let base = input.as_ptr();
         let incoming = to.recv_from(&mut input).await.unwrap();
@@ -495,6 +502,8 @@ async fn receive_server_flight(
         total += delivered;
     }
     assert_eq!(total, crypto.len());
+    assert_eq!(journal.outstanding().len(), crypto.len().div_ceil(block));
+    assert_eq!(budget.remaining(), Some(initial_credit - sent_bytes));
 }
 
 pub(super) async fn pending_initial_roundtrip(
@@ -806,6 +815,10 @@ pub(super) async fn pending_initial_roundtrip(
         let OriginalInitialRoute::Pending(pending) = routes.lookup(path, ORIGINAL_DCID, now) else {
             panic!("registered server");
         };
+        let mut budget = quic_lattice_model::PathAmplification::unvalidated();
+        // Credit the known valid Initial datagrams once; the shared budget
+        // is not reset when the server switches packet number spaces.
+        budget.receive_attributed(count as u64 * 1200);
         receive_server_flight(
             rx,
             tx,
@@ -813,7 +826,7 @@ pub(super) async fn pending_initial_roundtrip(
             pending.context().keys(),
             client.initial.keys.as_ref().unwrap(),
             &initial_flight,
-            tls,
+            (tls, &mut budget),
         )
         .await;
         let Some(KeyChange::Handshake {
@@ -829,7 +842,7 @@ pub(super) async fn pending_initial_roundtrip(
             &server_handshake,
             &client_handshake,
             &handshake_flight,
-            tls,
+            (tls, &mut budget),
         )
         .await;
         let mut finished = Vec::new();

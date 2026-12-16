@@ -11,7 +11,10 @@ mod crypto_receive;
 pub use crypto_receive::{BufferedRustlsCryptoReceive, CryptoReceiveError, RustlsCryptoReceive};
 
 mod crypto_send;
-pub use crypto_send::{CryptoLongPacketError, SealedCryptoLong, seal_crypto_v1_long};
+pub use crypto_send::{
+    CryptoLongPacketError, SealedCryptoLong, SentCryptoLong, TrackedCryptoLong,
+    TrackedCryptoLongError, seal_crypto_v1_long, seal_tracked_crypto_v1_long,
+};
 
 pub(crate) mod short;
 pub use short::{
