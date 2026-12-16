@@ -30,6 +30,13 @@ padding, and match responses to the original challenge; a decoded frame does
 not certify a path. See [RFC 9000 §8.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2).
 
 
+A bounded pending-challenge table correlates authenticated responses with
+the originally challenged path, regardless of the path on which a response
+arrives. It registers tokens after socket admission and consumes each valid
+response once. A challenge smaller than 1200 bytes can validate the address
+but does not prove the minimum path MTU. Validation policy and deadlines
+remain with the driver.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

@@ -35,6 +35,10 @@ mod termination;
 pub use termination::ConnectionTermination;
 mod path_amplification;
 pub use path_amplification::{PathAmplification, PathDatagramReservation};
+mod path_validation;
+pub use path_validation::{
+    PathChallengeError, PathChallengeReservation, PathChallenges, PathProof,
+};
 mod path_recovery;
 pub use path_recovery::{AckEvent, AckRecovery, PathRecovery};
 mod recovery_timer;

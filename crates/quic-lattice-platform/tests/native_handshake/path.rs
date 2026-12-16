@@ -1,4 +1,8 @@
-use quic_lattice_model::{AckHistory, PacketNumber, PacketNumberWidth, PathAmplification};
+use std::time::{Duration, Instant};
+
+use quic_lattice_model::{
+    AckHistory, PacketNumber, PacketNumberWidth, PathAmplification, PathChallenges, PathProof,
+};
 use quic_lattice_platform::packet::{
     LongPacketSealing, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer, ShortHeader,
     receive_v1_short, seal_v1_short_in_place,
@@ -79,8 +83,21 @@ pub(super) async fn exchange(
     let (mut output, mut input) = ([0; DATAGRAM_SIZE], [0; DATAGRAM_SIZE]);
     // Fixed only for a deterministic fixture, never a production token source.
     let token = b"probe123";
+    let epoch = Instant::now();
+    let route = (tx.local_addr().unwrap(), rx.local_addr().unwrap());
+    let mut pending = PathChallenges::<_, 2>::new();
+    let reserved = pending
+        .reserve(
+            route,
+            *token,
+            output.len(),
+            epoch.elapsed(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
     seal_probe(client, server, PathProbe::Challenge(token), &mut output);
-    tx.send_to(&output, rx.local_addr().unwrap()).await.unwrap();
+    tx.send_to(&output, route.1).await.unwrap();
+    reserved.commit();
     let PathProbe::Challenge(request) = read_probe(server, tx, rx, &mut input).await else {
         panic!("expected challenge");
     };
@@ -92,8 +109,18 @@ pub(super) async fn exchange(
     rx.send_to(&output, tx.local_addr().unwrap()).await.unwrap();
     reserved.commit();
     assert_eq!(allowance.remaining(), Some(2400));
+    let PathProbe::Response(response) = read_probe(client, rx, tx, &mut input).await else {
+        panic!("expected response");
+    };
     assert_eq!(
-        read_probe(client, rx, tx, &mut input).await,
-        PathProbe::Response(token)
+        pending.accept_authenticated_response(response, epoch.elapsed()),
+        Some(PathProof {
+            path: route,
+            minimum_mtu: true
+        })
+    );
+    assert_eq!(
+        pending.accept_authenticated_response(response, epoch.elapsed()),
+        None
     );
 }
