@@ -15,7 +15,7 @@ use super::{OpenedClientInitial, PendingInitial};
 
 mod tls_output;
 use tls_output::LongTlsDrain;
-pub use tls_output::{PendingLongTlsOutput, PendingLongTlsOutputError};
+pub use tls_output::{PendingLongTlsOutput, PendingLongTlsOutputError, PendingLongTlsSend};
 
 /// Failure starting server TLS after Initial tag verification.
 #[derive(Debug)]

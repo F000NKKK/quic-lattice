@@ -1,7 +1,15 @@
-use core::fmt;
+use core::{fmt, num::NonZeroUsize, time::Duration};
 
-use quic_lattice_model::{PacketNumberSpace, RetainedCrypto, VarInt};
+use quic_lattice_model::{
+    PacketNumberSpace, PacketNumberWidth, PacketNumbers, PathAmplification, RetainedCrypto, VarInt,
+};
+use quic_lattice_wire::V1LongPrefix;
 use tls_lattice::rustls::quic::KeyChange;
+
+use crate::packet::{
+    CryptoSendFlight, LongPacketSealing, RecoverableCryptoLong, SentCryptoLong,
+    TrackedCryptoLongError,
+};
 
 /// Outbound bytes drained from one TLS level, before a possible key change.
 /// The socket owner can keep this allocation for loss recovery without
@@ -10,6 +18,7 @@ pub struct PendingLongTlsOutput {
     space: PacketNumberSpace,
     offset: VarInt,
     bytes: Vec<u8>,
+    sent: usize,
     key_change: Option<KeyChange>,
 }
 
@@ -35,10 +44,76 @@ impl PendingLongTlsOutput {
             .expect("checked while draining TLS output")
     }
 
+    /// Number of bytes whose first transmission the socket has not yet accepted.
+    /// A zero result does not acknowledge the batch or release its retained bytes.
+    pub fn unsent_len(&self) -> usize {
+        self.bytes.len() - self.sent
+    }
+
+    /// Seal at most one sequential chunk with the current path allowance.
+    /// Supply the matching flight, allocator and keys for this route and level.
+    /// Commit only after UDP accepts the entire datagram. Cancelling a definitely
+    /// unsent draft releases its reservations without advancing the byte cursor.
+    /// Use the original retained bytes for retransmission, not this cursor.
+    pub fn seal_next<'packet, 'state, P: LongPacketSealing>(
+        &'state mut self,
+        (prefix, width): (&V1LongPrefix<'_>, PacketNumberWidth),
+        limit: NonZeroUsize,
+        (flight, numbers, path): (
+            &'state mut CryptoSendFlight,
+            &mut PacketNumbers,
+            &'state mut PathAmplification,
+        ),
+        sent_at: Duration,
+        output: (&'packet mut [u8], &P),
+    ) -> Result<Option<PendingLongTlsSend<'packet, 'state>>, TrackedCryptoLongError<P::Error>> {
+        let len = self.unsent_len().min(limit.get());
+        if len == 0 {
+            return Ok(None);
+        }
+        let offset = VarInt::new(self.offset.get() + self.sent as u64)
+            .expect("checked while draining TLS output");
+        let retained = RetainedCrypto::new(self.space, self.offset, &self.bytes)
+            .expect("checked while draining TLS output");
+        let packet = flight.seal_retained(
+            prefix,
+            width,
+            (&retained, offset, len),
+            (numbers, path),
+            sent_at,
+            output,
+        )?;
+        Ok(Some(PendingLongTlsSend {
+            packet,
+            sent: &mut self.sent,
+        }))
+    }
+
     /// Take the keys for future output without changing this batch's level.
     /// 1-RTT keys alone are not proof that the peer has finished handshaking.
     pub fn take_key_change(&mut self) -> Option<KeyChange> {
         self.key_change.take()
+    }
+}
+
+/// A protected draft that advances the first-transmission cursor on commit.
+#[must_use = "commit only after UDP accepts the whole datagram"]
+pub struct PendingLongTlsSend<'packet, 'state> {
+    packet: RecoverableCryptoLong<'packet, 'state>,
+    sent: &'state mut usize,
+}
+
+impl PendingLongTlsSend<'_, '_> {
+    /// Bytes to submit as one atomic UDP send.
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.packet.as_bytes()
+    }
+
+    /// Record the sent range and advance the batch only after UDP acceptance.
+    pub fn commit(self) -> SentCryptoLong {
+        let receipt = self.packet.commit();
+        *self.sent += receipt.len;
+        receipt
     }
 }
 
@@ -121,6 +196,7 @@ impl LongTlsDrain {
             space,
             offset,
             bytes,
+            sent: 0,
             key_change,
         }))
     }

@@ -65,6 +65,13 @@ and CRYPTO offset. Rustls key changes apply to future bytes, not the batch
 returned alongside the keys. A batch that exceeds the retained byte budget
 fails the route; promoting a session still requires peer authentication.
 
+Once retained, a batch can lend one bounded chunk for its first transmission.
+A successful atomic UDP send commits the cursor, path allowance and exact
+sent range together. A definitely unsent draft leaves that chunk pending;
+the next seal uses a fresh packet number if protection already took place.
+Finishing the cursor does not retire the batch: recovery can still borrow
+its original bytes until their ACKs or retirement.
+
 The PATH_CHALLENGE and PATH_RESPONSE codecs borrow exactly eight data bytes
 from the received packet and write directly to the outgoing packet buffer.
 The driver must supply unpredictable challenges, select the outgoing path and
