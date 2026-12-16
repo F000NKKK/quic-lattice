@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 pub mod packet;
+pub mod routing;
 
 use std::{future::Future, io, net::SocketAddr, time::Instant};
 

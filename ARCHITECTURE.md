@@ -62,6 +62,12 @@ provided by the driver. Once a sequence is below the accepted watermark,
 reordered advertisements cannot restore it. Local ID issuance and routing
 lookup remain separate.
 
+The local ID index bounds existing-connection routing entries. Long-header
+lookup reads the v1 invariant destination field; short-header lookup uses
+the endpoint's known ID width. A route is only a candidate handle, not
+an authenticated packet. Unknown IDs, truncation, zero-ID connections and
+version negotiation are left to endpoint policy; no lookup creates state.
+
 ## Protected stream packets
 
 The Application Data dispatcher can reject a wrong destination ID before

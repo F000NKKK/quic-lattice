@@ -1,13 +1,15 @@
 use std::time::{Duration, Instant};
 
 use quic_lattice_model::{
-    AckHistory, ConnectionReceive, PacketNumber, PacketNumberWidth, PathAmplification,
-    PathChallenges, PathProof, PathSelection, PathSwitch, PeerConnectionIds, StreamId, VarInt,
+    AckHistory, ConnectionReceive, LocalConnectionIds, PacketNumber, PacketNumberWidth,
+    PathAmplification, PathChallenges, PathProof, PathSelection, PathSwitch, PeerConnectionIds,
+    StreamId, VarInt,
 };
 use quic_lattice_platform::packet::{
     LongPacketSealing, ReceivedShortPacket, RustlsPacketOpener, RustlsPacketSealer, ShortHeader,
     StreamChunk, receive_v1_short, seal_v1_short_in_place,
 };
+use quic_lattice_platform::routing::route_existing_v1;
 use quic_lattice_wire::{
     ConnectionIdFrame, FrameRef, NewConnectionId, PathProbe, StreamFrameEncoder,
 };
@@ -111,6 +113,12 @@ pub(super) async fn exchange(
     let ConnectionIdFrame::New(from_server) = from_server else {
         unreachable!()
     };
+    let mut server_routes = LocalConnectionIds::<_, 8>::new(2).unwrap();
+    let old_destination: [u8; 8] = server.source.try_into().unwrap();
+    server_routes.register(old_destination, 1_u8).unwrap();
+    server_routes
+        .register(from_server.connection_id().try_into().unwrap(), 1)
+        .unwrap();
     let mut server_ids = PeerConnectionIds::<_, 2>::new(old_route, server.source, None).unwrap();
     assert_eq!(
         server_ids.receive(
@@ -176,6 +184,7 @@ pub(super) async fn exchange(
                 data: b"ab",
             },
         ),
+        &server_routes,
         &mut server_history,
         &mut stream,
     )
@@ -301,6 +310,7 @@ pub(super) async fn exchange(
                 data: b"cd",
             },
         ),
+        &server_routes,
         &mut server_history,
         &mut stream,
     )
@@ -353,6 +363,9 @@ pub(super) async fn exchange(
     )
     .await;
     assert_eq!(received, retired);
+    assert!(server_routes.retire(&old_destination, &1));
+    assert_eq!(server_routes.lookup(&old_destination), None);
+    assert_eq!(server_routes.lookup(server_cid.connection_id()), Some(&1));
 }
 
 async fn exchange_stream(
@@ -360,6 +373,7 @@ async fn exchange_stream(
     (tx, rx): (&impl UdpSocket, &impl UdpSocket),
     (input, output): (&mut [u8], &mut [u8]),
     (destination, number, chunk): (&[u8], u64, StreamChunk<'_>),
+    routes: &LocalConnectionIds<u8, 8>,
     history: &mut AckHistory<4>,
     stream: &mut ConnectionReceive<'_>,
 ) {
@@ -385,6 +399,11 @@ async fn exchange_stream(
     assert_eq!(
         (read.peer, read.truncated, read.len),
         (tx.local_addr().unwrap(), false, len)
+    );
+    assert_eq!(
+        route_existing_v1(routes, &input[..read.len], read.truncated),
+        Ok(Some(&1)),
+        "both issued destination IDs route to the same connection"
     );
     let ReceivedShortPacket::New(packet) = receive_v1_short(
         &mut input[..read.len],

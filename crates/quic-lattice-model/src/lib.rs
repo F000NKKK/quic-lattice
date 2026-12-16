@@ -19,6 +19,8 @@ mod stream_receive;
 pub use stream_receive::{StreamReceive, StreamReceiveError};
 mod receive_window;
 pub use receive_window::{ReceiveWindow, ReceiveWindowError};
+mod local_connection_ids;
+pub use local_connection_ids::{LocalConnectionIdError, LocalConnectionIds};
 mod peer_connection_ids;
 pub use peer_connection_ids::{
     PeerConnectionId, PeerConnectionIdError, PeerConnectionIds, V1_MAX_CONNECTION_ID_LEN,
