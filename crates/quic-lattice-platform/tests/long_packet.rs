@@ -481,3 +481,96 @@ fn first_client_initial_opens_inline_only_after_policy_allows_it() {
     assert_eq!(remaining.as_ptr(), base.wrapping_add(len));
     assert_eq!(remaining, &original[len..]);
 }
+
+#[test]
+fn handshake_slots_reject_before_keys_and_reclaim_on_every_exit() {
+    use async_lattice::runtime::semaphore::TryAcquireError;
+    use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
+    use quic_lattice_platform::packet::{RustlsPacketSealer, seal_v1_long};
+    use quic_lattice_platform::routing::{
+        ClientInitialError, InitialAdmissionError, InitialHandshakeSlots, OpenClientInitialError,
+    };
+    use quic_lattice_wire::V1LongPrefix;
+
+    #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
+    let provider = crypto::ring::default_provider();
+    #[cfg(all(not(feature = "tls-rustls-ring"), feature = "tls-rustls-aws-lc"))]
+    let provider = crypto::aws_lc_rs::default_provider();
+
+    let dcid = b"test-dcid";
+    let keys = v1_initial_keys(&provider, dcid, Side::Client).unwrap();
+    let prefix = V1LongPrefix::new(V1PacketKind::Initial, dcid, b"client00", &[]).unwrap();
+    let mut original = [0; V1_MIN_DATAGRAM_BYTES];
+    let len = seal_v1_long(
+        &prefix,
+        PacketNumber::new(1).unwrap(),
+        PacketNumberWidth::Two,
+        &[0; 32],
+        &mut original,
+        &RustlsPacketSealer(&keys.local),
+    )
+    .unwrap();
+
+    let slots = InitialHandshakeSlots::new(1);
+    let mut first = original;
+    let pending = slots
+        .try_open(&mut first, false, &provider, |_| Some(1))
+        .unwrap()
+        .unwrap();
+    let (_, _, _, pending) = pending.into_parts();
+    assert_eq!(*pending.context(), 1);
+    let mut next = original;
+    assert!(matches!(
+        slots.try_open(&mut next, true, &provider, |_| Some(())),
+        Err(InitialAdmissionError::Initial(
+            OpenClientInitialError::Framing(ClientInitialError::Truncated)
+        ))
+    ));
+    assert!(matches!(
+        slots.try_open(&mut next, false, &provider, |_| -> Option<()> {
+            panic!("full")
+        }),
+        Err(InitialAdmissionError::Capacity(TryAcquireError::NoPermits))
+    ));
+    assert_eq!(next, original);
+    assert_eq!(pending.into_context(), 1);
+
+    assert!(
+        slots
+            .try_open(&mut next, false, &provider, |_| None::<()>)
+            .unwrap()
+            .is_none()
+    );
+    let mut missing_keys = provider.clone();
+    missing_keys.cipher_suites.clear();
+    assert!(matches!(
+        slots.try_open(&mut next, false, &missing_keys, |_| Some(())),
+        Err(InitialAdmissionError::Initial(
+            OpenClientInitialError::Keys(_)
+        ))
+    ));
+    next[len - 1] ^= 1;
+    assert!(matches!(
+        slots.try_open(&mut next, false, &provider, |_| Some(())),
+        Err(InitialAdmissionError::Initial(
+            OpenClientInitialError::Packet(_)
+        ))
+    ));
+    next = original;
+    drop(
+        slots
+            .try_open(&mut next, false, &provider, |_| Some(()))
+            .unwrap()
+            .unwrap(),
+    );
+    slots.close();
+    next = original;
+    assert!(matches!(
+        slots.try_open(&mut next, false, &provider, |_| -> Option<()> {
+            panic!("closed")
+        }),
+        Err(InitialAdmissionError::Capacity(TryAcquireError::Closed))
+    ));
+    assert_eq!(next, original);
+}

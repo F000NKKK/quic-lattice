@@ -241,3 +241,11 @@ one operation. The caller publishes the route and records its first packet
 number only after successful startup. The same receive window is retained
 for later Initial fragments. No socket, Retry policy or ACK scheduling is
 created by this operation.
+
+A listener can use QUIC handshake slots backed by Async Lattice's semaphore.
+Framing is checked before reserving a slot; a full or closed listener drops
+this new attempt without running admission policy or deriving packet keys.
+A reserved slot follows the opening result into the pending TLS session.
+Dropping the result or a failed, cancelled or completed handshake returns
+capacity. The driver owns handshake deadlines, established-connection limits
+and all packet routing; this gate does not maintain a waiting queue.

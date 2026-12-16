@@ -88,7 +88,7 @@ impl<'datagram, T> OpenedClientInitial<'datagram, T> {
 mod tests {
     use super::*;
     use crate::packet::{RustlsPacketSealer, seal_v1_long};
-    use crate::routing::open_first_client_initial;
+    use crate::routing::InitialHandshakeSlots;
     use quic_lattice_model::{PacketNumber, PacketNumberWidth, V1_MIN_DATAGRAM_BYTES};
     use quic_lattice_wire::{V1LongPrefix, V1PacketKind};
     use std::sync::Arc;
@@ -132,11 +132,13 @@ mod tests {
             &RustlsPacketSealer(&keys.local),
         )
         .unwrap();
+        let slots = InitialHandshakeSlots::new(1);
         let mut datagram = original;
         let mut bytes = [0; 4096];
         let mut bitmap = [0; 512];
         let mut handshake = RustlsCryptoReceive::handshake(&mut bytes, &mut bitmap).unwrap();
-        let opened = open_first_client_initial(&mut datagram, false, &provider, |_| Some(()))
+        let opened = slots
+            .try_open(&mut datagram, false, &provider, |_| Some(()))
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -145,7 +147,8 @@ mod tests {
         ));
 
         datagram = original;
-        let opened = open_first_client_initial(&mut datagram, false, &provider, |_| Some(()))
+        let opened = slots
+            .try_open(&mut datagram, false, &provider, |_| Some(()))
             .unwrap()
             .unwrap();
         let mut initial = RustlsCryptoReceive::initial(&mut bytes, &mut bitmap).unwrap();
@@ -155,5 +158,13 @@ mod tests {
                 CryptoReceiveError::UnexpectedFrame
             ))
         ));
+        datagram = original;
+        assert!(
+            slots
+                .try_open(&mut datagram, false, &provider, |_| Some(()))
+                .unwrap()
+                .is_some(),
+            "a rejected TLS startup must release its reserved slot"
+        );
     }
 }

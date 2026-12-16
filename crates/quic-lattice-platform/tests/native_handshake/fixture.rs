@@ -9,7 +9,9 @@ use quic_lattice_model::{AckAdmission, AckHistory, PacketNumber, PacketNumberWid
 use quic_lattice_platform::packet::{
     ReceivedLongPacket, RustlsCryptoReceive, RustlsPacketOpener, RustlsPacketSealer, seal_v1_long,
 };
-use quic_lattice_platform::routing::{open_first_client_initial, route_existing_v1_long};
+use quic_lattice_platform::routing::{
+    InitialHandshakeSlots, PendingInitial, route_existing_v1_long,
+};
 use quic_lattice_wire::{LongHeaderRef, V1LongPrefix, V1PacketKind, encode_crypto};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use std::sync::Arc;
@@ -83,6 +85,8 @@ pub(super) fn peers<'a>(
         handshake: Level::new(RustlsCryptoReceive::handshake(ch, chm).unwrap(), None),
         application: None,
         pending_initial: None,
+        initial_slots: None,
+        pending_slot: None,
     };
     let server = Peer {
         tls: None,
@@ -92,6 +96,8 @@ pub(super) fn peers<'a>(
         handshake: Level::new(RustlsCryptoReceive::handshake(sh, shm).unwrap(), None),
         application: None,
         pending_initial: Some((crypto, server, server_params.to_vec())),
+        initial_slots: Some(InitialHandshakeSlots::new(1)),
+        pending_slot: None,
     };
     (client, server)
 }
@@ -124,6 +130,8 @@ pub(super) struct Peer<'a> {
     handshake: Level<'a>,
     pub(super) application: Option<Keys>,
     pending_initial: Option<(Arc<crypto::CryptoProvider>, RustlsServer, Vec<u8>)>,
+    initial_slots: Option<InitialHandshakeSlots>,
+    pending_slot: Option<PendingInitial<()>>,
 }
 
 impl Peer<'_> {
@@ -252,23 +260,23 @@ pub(super) async fn flight(
                     "server TLS must not start before seeing a Client Initial"
                 );
                 let (crypto, server, params) = to.pending_initial.take().unwrap();
-                let initial = open_first_client_initial(
-                    &mut buffer[..meta.len],
-                    meta.truncated,
-                    &crypto,
-                    |header| {
+                let initial = to
+                    .initial_slots
+                    .as_ref()
+                    .unwrap()
+                    .try_open(&mut buffer[..meta.len], meta.truncated, &crypto, |header| {
                         (header.destination_id() == ORIGINAL_DCID
                             && header.source_id() == CLIENT_CID
                             && header.initial_token() == Some(&[][..]))
                         .then_some(())
-                    },
-                )
-                .unwrap()
-                .expect("policy admits the fixture client");
+                    })
+                    .unwrap()
+                    .expect("policy admits the fixture client");
                 let started = initial
                     .start_tls(&server, params, &mut receiving.receive)
                     .unwrap();
-                let (packet, tail, keys, ()) = started.initial.into_parts();
+                let (packet, tail, keys, pending) = started.initial.into_parts();
+                to.pending_slot = Some(pending);
                 to.tls = Some(started.tls);
                 assert_eq!(receiving.history.record(packet.number()), AckAdmission::New);
                 routes
@@ -314,6 +322,9 @@ pub(super) async fn flight(
                     .feed(&packet, to.tls.as_mut().unwrap())
                     .unwrap()
             });
+            if !to.tls.as_ref().unwrap().is_handshaking() {
+                to.pending_slot = None;
+            }
             if !reordered {
                 assert_eq!(delivered, data.len());
             } else if start > 0 {
