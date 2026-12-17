@@ -1873,6 +1873,7 @@ pub(super) async fn pending_initial_roundtrip(
                         application.borrow_mut().take().unwrap(),
                         path.peer,
                         AckHistory::<4>::new(),
+                        quic_lattice_platform::packet::RetainedPeerReceiveSlot::new(),
                     )
                 };
             let mut denied = LocalConnectionIds::new(0).unwrap();
@@ -1923,7 +1924,7 @@ pub(super) async fn pending_initial_roundtrip(
             assert_eq!(routes.next_deadline(), None);
             assert!(issued.lookup(&issued_id).is_none());
             assert!(issued.lookup(&secondary_id).is_none());
-            let (generation, live_tls, _, _, _) = established.lookup(&issued_id).unwrap();
+            let (generation, live_tls, _, _, _, _) = established.lookup(&issued_id).unwrap();
             assert_eq!(*generation, FIXTURE_GENERATION);
             assert!(!live_tls.is_handshaking());
             assert_eq!(live_tls.alpn_protocol(), Some(b"h3".as_slice()));
@@ -2008,11 +2009,13 @@ pub(super) async fn pending_initial_roundtrip(
                     datagram,
                     meta.truncated,
                     |route| {
-                        (permit && meta.peer == route.3).then_some(ShortReceiveContext {
-                            history: &mut route.4,
-                            expected_phase: false,
-                            protection: &route.2.remote,
-                        })
+                        (permit && route.5.can_admit() && meta.peer == route.3).then_some(
+                            ShortReceiveContext {
+                                history: &mut route.4,
+                                expected_phase: false,
+                                protection: &route.2.remote,
+                            },
+                        )
                     },
                 )
                 .unwrap();
@@ -2050,6 +2053,14 @@ pub(super) async fn pending_initial_roundtrip(
                             )
                             .unwrap();
                         let mut progress = dispatch.into_retained_peer_receive().unwrap();
+                        let acquire = |incoming| {
+                            assert_eq!(incoming, id);
+                            assert_eq!(index, 0, "registered stream keeps its buffer");
+                            let lease = stream_pool.try_acquire().unwrap();
+                            assert_eq!(lease.as_ref().as_ptr(), stream_address);
+                            ContiguousReceiveStorage::new(lease, 8)
+                        };
+                        let new_bytes;
                         if receive.stream(id).is_none() {
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
                             // The verified stream is retried in the same dispatch if
@@ -2078,30 +2089,72 @@ pub(super) async fn pending_initial_roundtrip(
                             assert!(receive.stream(id).is_none());
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
                             assert_eq!(receive.used(), VarInt::ZERO);
-                            drop(occupied);
-                            let mut waiting = std::collections::VecDeque::from([progress]);
+                            assert!(admitted.route.5.try_park(progress).is_ok());
+                            assert!(!admitted.route.5.can_admit());
                             assert!(matches!(
                                 storage_pool.try_acquire(),
                                 Err(PoolError::Exhausted)
                             ));
-                            progress = waiting.pop_front().unwrap();
+
+                            // Read another encrypted packet using a separate receive
+                            // buffer. This blocked route must not advance ACK history.
+                            tx.send_to(&wires[1][..lengths[1]], path.local)
+                                .await
+                                .unwrap();
+                            let mut incoming = [0; 128];
+                            let meta = rx.recv_from(&mut incoming).await.unwrap();
+                            let mut rejected = OwnedBuffer::new(incoming);
+                            rejected.retain(0..meta.len).unwrap();
+                            assert!(
+                                receive_routed_v1_short_owned_mut(
+                                    &mut established,
+                                    rejected,
+                                    meta.truncated,
+                                    |route| {
+                                        (route.5.can_admit() && meta.peer == route.3).then_some(
+                                            ShortReceiveContext {
+                                                history: &mut route.4,
+                                                expected_phase: false,
+                                                protection: &route.2.remote,
+                                            },
+                                        )
+                                    },
+                                )
+                                .unwrap()
+                                .is_none()
+                            );
+                            let route = established.lookup_mut(&issued_id).unwrap();
+                            assert_eq!(route.4.ranges()[0].largest, 0);
+                            assert_eq!(route.5.pending_mut().unwrap().packet().number(), number);
+                            drop(occupied);
+                            new_bytes = route
+                                .5
+                                .pending_mut()
+                                .unwrap()
+                                .apply(
+                                    &mut receive,
+                                    quic_lattice_model::EndpointRole::Server,
+                                    advertised,
+                                    &mut openings,
+                                    &mut uni_openings,
+                                    acquire,
+                                )
+                                .unwrap();
+                            assert!(!route.5.can_admit());
+                            progress = route.5.take().unwrap();
+                            assert!(route.5.can_admit());
+                        } else {
+                            new_bytes = progress
+                                .apply(
+                                    &mut receive,
+                                    quic_lattice_model::EndpointRole::Server,
+                                    advertised,
+                                    &mut openings,
+                                    &mut uni_openings,
+                                    acquire,
+                                )
+                                .unwrap();
                         }
-                        let new_bytes = progress
-                            .apply(
-                                &mut receive,
-                                quic_lattice_model::EndpointRole::Server,
-                                advertised,
-                                &mut openings,
-                                &mut uni_openings,
-                                |incoming| {
-                                    assert_eq!(incoming, id);
-                                    assert_eq!(index, 0, "registered stream keeps its buffer");
-                                    let lease = stream_pool.try_acquire().unwrap();
-                                    assert_eq!(lease.as_ref().as_ptr(), stream_address);
-                                    ContiguousReceiveStorage::new(lease, 8)
-                                },
-                            )
-                            .unwrap();
                         assert!(matches!(
                             stream_pool.try_acquire(),
                             Err(PoolError::Exhausted)
@@ -2131,6 +2184,12 @@ pub(super) async fn pending_initial_roundtrip(
                             Err(PoolError::Exhausted)
                         ));
                         assert!(progress.is_complete());
+                        let progress = established
+                            .lookup_mut(&issued_id)
+                            .unwrap()
+                            .5
+                            .try_park(progress)
+                            .expect_err("a completed cursor must not block route admission");
                         let original = progress.into_packet();
                         assert_eq!(original.number(), number);
                         assert_eq!(

@@ -281,6 +281,60 @@ impl<B: AsRef<[u8]>> RetainedPeerReceive<B> {
     }
 }
 
+/// One route-owned slot for an authenticated packet blocked on receive storage.
+///
+/// The route must check [Self::can_admit] before opening another application
+/// packet or admitting its packet number. An occupied slot must not be used to
+/// pause the shared socket; datagrams for other routes can still be dispatched.
+/// Drop the slot with the route to reclaim its buffer without applying more frames.
+#[must_use]
+pub struct RetainedPeerReceiveSlot<B> {
+    pending: Option<RetainedPeerReceive<B>>,
+}
+
+impl<B> RetainedPeerReceiveSlot<B> {
+    /// An empty slot does not allocate or retain a buffer.
+    pub const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// The caller can attempt admission through this route.
+    pub const fn can_admit(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    /// Retry within the slot while keeping new packet admission blocked.
+    pub fn pending_mut(&mut self) -> Option<&mut RetainedPeerReceive<B>> {
+        self.pending.as_mut()
+    }
+
+    /// Return the original cursor and release the slot.
+    pub const fn take(&mut self) -> Option<RetainedPeerReceive<B>> {
+        self.pending.take()
+    }
+}
+
+impl<B: AsRef<[u8]>> RetainedPeerReceiveSlot<B> {
+    /// Park an unfinished cursor without cloning bytes or replacing a prior
+    /// packet. Returns the cursor intact if occupied or already complete.
+    pub fn try_park(
+        &mut self,
+        packet: RetainedPeerReceive<B>,
+    ) -> Result<(), RetainedPeerReceive<B>> {
+        if self.pending.is_some() || packet.is_complete() {
+            return Err(packet);
+        }
+        self.pending = Some(packet);
+        Ok(())
+    }
+}
+
+impl<B> Default for RetainedPeerReceiveSlot<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A peer close retains the original packet owner, lending only its reason.
 #[derive(Debug)]
 pub struct OwnedPeerClose<B> {

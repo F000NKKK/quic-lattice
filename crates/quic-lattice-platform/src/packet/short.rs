@@ -11,8 +11,8 @@ pub use owned::{
 };
 mod stream;
 pub use dispatch::{
-    OwnedPeerClose, PeerReceiveProgress, RetainedPeerReceive, ShortDispatch, ShortPeerReceiveError,
-    ShortStreamReceiveError,
+    OwnedPeerClose, PeerReceiveProgress, RetainedPeerReceive, RetainedPeerReceiveSlot,
+    ShortDispatch, ShortPeerReceiveError, ShortStreamReceiveError,
 };
 pub use owned::{OwnedShortAdmission, OwnedShortError, OwnedShortPacket, receive_v1_short_owned};
 

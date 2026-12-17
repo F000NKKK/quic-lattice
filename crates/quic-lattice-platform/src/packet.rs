@@ -29,11 +29,11 @@ pub(crate) mod short;
 pub use short::{
     AckPacketError, OpenShortPacketError, OpenedShortPacket, OwnedPeerClose, OwnedShortAdmission,
     OwnedShortError, OwnedShortPacket, PeerReceiveProgress, ReceiveShortPacketError,
-    ReceivedShortPacket, RetainedPeerReceive, SealShortPacketError, SealedStream, ShortDispatch,
-    ShortHeader, ShortPeerReceiveError, ShortStreamReceiveError, StreamChunk, StreamPacketError,
-    TrackedAck, TrackedStream, open_v1_short, receive_v1_short, receive_v1_short_owned,
-    seal_stream_v1_short, seal_tracked_ack_v1_short, seal_tracked_stream_v1_short,
-    seal_v1_short_in_place,
+    ReceivedShortPacket, RetainedPeerReceive, RetainedPeerReceiveSlot, SealShortPacketError,
+    SealedStream, ShortDispatch, ShortHeader, ShortPeerReceiveError, ShortStreamReceiveError,
+    StreamChunk, StreamPacketError, TrackedAck, TrackedStream, open_v1_short, receive_v1_short,
+    receive_v1_short_owned, seal_stream_v1_short, seal_tracked_ack_v1_short,
+    seal_tracked_stream_v1_short, seal_v1_short_in_place,
 };
 mod seal;
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
