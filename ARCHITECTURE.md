@@ -64,6 +64,12 @@ the same generation to move TLS state to reserved live storage. It returns
 the handshake permit and removes the original alias and all its pending
 issued hints. A live-capacity refusal does not consume any of them.
 
+Drivers can use `promote_issued_initial_tls_into` to publish an established
+route of their own type in that same reserved slot. Once authenticated TLS
+and the owner generation are verified, the conversion takes the unique
+owner. A driver that no longer needs Initial receive storage can return its
+lease right there without taking the just-published live entry back out.
+
 The issued-CID Handshake dispatcher can select keys, receive storage and
 the exact send flight together for the same live generation. Wrong path,
 expired or stale generation, and duplicate numbers cannot dispatch recovery.

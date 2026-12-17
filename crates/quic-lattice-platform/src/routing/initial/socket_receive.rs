@@ -256,23 +256,48 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
         issued_id: [u8; WIDTH],
         is_current: impl FnOnce(&T, &G) -> bool,
     ) -> Result<(), PromoteInitialRouteError> {
+        self.promote_issued_initial_tls_into(now, pending, live, issued_id, is_current, |tls| tls)
+    }
+
+    /// Convert a completed handshake into the driver's live route directly
+    /// in the issued-CID table. This uses the same expiry, TLS readiness and
+    /// generation checks as [Self::promote_issued_initial_tls]. A full or
+    /// conflicting live table never calls the converter.
+    ///
+    /// The converter takes the unique TLS owner after its pending aliases
+    /// and handshake permit are retired, using an already reserved live
+    /// slot. It may keep the original receive storage or move just the
+    /// values needed for established traffic. Prepare any fallible driver
+    /// state before calling: conversion cannot return a rollback request.
+    pub fn promote_issued_initial_tls_into<const WIDTH: usize, G, L>(
+        &mut self,
+        now: Instant,
+        pending: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        live: &mut LocalConnectionIds<L, WIDTH>,
+        issued_id: [u8; WIDTH],
+        is_current: impl FnOnce(&T, &G) -> bool,
+        into_live: impl FnOnce(BufferedPendingInitialTls<S, T>) -> L,
+    ) -> Result<(), PromoteInitialRouteError> {
         use PromoteInitialRouteError::Original;
-        let hint = pending
-            .lookup(&issued_id)
-            .ok_or(Original(TakeInitialRouteError::Missing))?;
-        let (path, id, len) = (hint.path, hint.original_id, hint.len);
-        let original = &id[..len];
+        if pending.lookup(&issued_id).is_none() {
+            return Err(Original(TakeInitialRouteError::Missing));
+        }
         live.try_register_with(issued_id, || {
-            self.take_pending(path, original, now, |owner| {
-                let owner = owner.context();
-                owner.tls().is_some_and(|tls| !tls.is_handshaking())
-                    && is_current(owner.context(), &hint.generation)
-            })
-            .map(PendingInitial::into_context)
-            .map_err(Original)
-        })?;
-        pending.retain(|hint| hint.path != path || &hint.original_id[..hint.len] != original);
-        Ok(())
+            let hint = pending
+                .lookup(&issued_id)
+                .ok_or(Original(TakeInitialRouteError::Missing))?;
+            let (path, id, len) = (hint.path, hint.original_id, hint.len);
+            let original = &id[..len];
+            let owner = self
+                .take_pending(path, original, now, |owner| {
+                    let owner = owner.context();
+                    owner.tls().is_some_and(|tls| !tls.is_handshaking())
+                        && is_current(owner.context(), &hint.generation)
+                })
+                .map_err(Original)?;
+            pending.retain(|hint| hint.path != path || &hint.original_id[..hint.len] != original);
+            Ok(into_live(owner.into_context()))
+        })
     }
 
     /// Reclaim pending issued hints after original routing changes: fatal TLS

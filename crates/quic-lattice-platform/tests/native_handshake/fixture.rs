@@ -917,6 +917,7 @@ async fn relay_flight_ack(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PendingRouteCase {
     Complete,
+    DriverHandoff,
     ExpiredPromotion,
     Probe,
     FrameRefusal,
@@ -1216,7 +1217,10 @@ pub(super) async fn pending_initial_roundtrip(
     ));
     if matches!(
         case,
-        PendingRouteCase::Complete | PendingRouteCase::ExpiredPromotion | PendingRouteCase::Probe
+        PendingRouteCase::Complete
+            | PendingRouteCase::DriverHandoff
+            | PendingRouteCase::ExpiredPromotion
+            | PendingRouteCase::Probe
     ) {
         let mut live = LocalConnectionIds::new(1).unwrap();
         assert_eq!(
@@ -1388,7 +1392,7 @@ pub(super) async fn pending_initial_roundtrip(
             )
             .await
         });
-        {
+        let server_application = {
             let OriginalInitialRoute::Pending(pending) =
                 routes.lookup_mut(path, ORIGINAL_DCID, now)
             else {
@@ -1404,11 +1408,11 @@ pub(super) async fn pending_initial_roundtrip(
             assert!(output.next_batch(PacketNumberSpace::Initial).is_none());
             let handshake = output.next_batch(PacketNumberSpace::Handshake).unwrap();
             assert_eq!(handshake.offset(), VarInt::ZERO);
-            assert!(matches!(
-                handshake.take_key_change(),
-                Some(KeyChange::OneRtt { .. })
-            ));
-        }
+            let Some(KeyChange::OneRtt { keys, .. }) = handshake.take_key_change() else {
+                panic!("server produces application keys before Handshake flight");
+            };
+            keys
+        };
         let Some(KeyChange::Handshake {
             keys: client_handshake,
         }) = tls.write_hs(&mut Vec::new())
@@ -1585,10 +1589,13 @@ pub(super) async fn pending_initial_roundtrip(
         assert!(matches!(refused, InitialTlsDatagram::Refused));
         assert_eq!(saved_initial_ack, old_ack);
         let mut finished = Vec::new();
-        assert!(matches!(
-            tls.write_hs(&mut finished),
-            Some(KeyChange::OneRtt { .. })
-        ));
+        let Some(KeyChange::OneRtt {
+            keys: client_application,
+            ..
+        }) = tls.write_hs(&mut finished)
+        else {
+            panic!("client produces application keys after authenticating the server");
+        };
         assert!(!finished.is_empty());
 
         let prefix =
@@ -1850,6 +1857,116 @@ pub(super) async fn pending_initial_roundtrip(
                 ))
             );
             assert!(live.lookup(&issued_id).is_none());
+            return;
+        }
+        if case == PendingRouteCase::DriverHandoff {
+            let conversions = std::cell::Cell::new(0);
+            let application = std::cell::RefCell::new(Some(server_application));
+            let take_live =
+                |owner: quic_lattice_platform::routing::BufferedPendingInitialTls<_, u8>| {
+                    conversions.set(conversions.get() + 1);
+                    // The driver retains TLS but no longer needs Initial reassembly storage.
+                    let (tls, _, generation) = owner.into_parts().unwrap();
+                    (generation, tls, application.borrow_mut().take().unwrap())
+                };
+            let mut denied = LocalConnectionIds::new(0).unwrap();
+            assert!(matches!(
+                routes.promote_issued_initial_tls_into(
+                    now,
+                    &mut issued,
+                    &mut denied,
+                    issued_id,
+                    same_generation,
+                    take_live
+                ),
+                Err(PromoteInitialRouteError::Issued(
+                    quic_lattice_model::LocalConnectionIdError::Capacity
+                ))
+            ));
+            let mut established = LocalConnectionIds::new(1).unwrap();
+            assert_eq!(
+                routes.promote_issued_initial_tls_into(
+                    now,
+                    &mut issued,
+                    &mut established,
+                    issued_id,
+                    |_, _| false,
+                    take_live
+                ),
+                Err(PromoteInitialRouteError::Original(
+                    TakeInitialRouteError::StaleOwner
+                ))
+            );
+            assert_eq!(conversions.get(), 0);
+            assert!(issued.lookup(&secondary_id).is_some());
+            assert!(matches!(
+                storage_pool.try_acquire(),
+                Err(PoolError::Exhausted)
+            ));
+            routes
+                .promote_issued_initial_tls_into(
+                    now,
+                    &mut issued,
+                    &mut established,
+                    issued_id,
+                    same_generation,
+                    take_live,
+                )
+                .unwrap();
+            assert_eq!(conversions.get(), 1);
+            assert_eq!(routes.next_deadline(), None);
+            assert!(issued.lookup(&issued_id).is_none());
+            assert!(issued.lookup(&secondary_id).is_none());
+            let (generation, tls, _) = established.lookup(&issued_id).unwrap();
+            assert_eq!(*generation, FIXTURE_GENERATION);
+            assert!(!tls.is_handshaking());
+            assert_eq!(tls.alpn_protocol(), Some(b"h3".as_slice()));
+            assert_eq!(
+                storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+                storage_address
+            );
+            assert!(
+                slots
+                    .try_open(&mut admission_probe, false, provider, |_| Some(()))
+                    .unwrap()
+                    .is_some()
+            );
+
+            use quic_lattice_platform::packet::{
+                ShortHeader, open_v1_short, seal_v1_short_in_place,
+            };
+            use quic_lattice_platform::routing::route_existing_v1;
+            let number = PacketNumber::new(0).unwrap();
+            let header =
+                ShortHeader::new(&issued_id, PacketNumberWidth::Two, false, false).unwrap();
+            let mut wire = [0; 128];
+            wire[header.payload_offset()] = 1; // PING
+            let length = seal_v1_short_in_place(
+                &header,
+                number,
+                2,
+                &mut wire,
+                &RustlsPacketSealer(&client_application.local),
+            )
+            .unwrap();
+            tx.send_to(&wire[..length], path.local).await.unwrap();
+            let meta = rx.recv_from(&mut wire).await.unwrap();
+            assert_eq!(meta.peer, path.peer);
+            let (generation, _, keys) =
+                route_existing_v1(&established, &wire[..meta.len], meta.truncated)
+                    .unwrap()
+                    .expect("next datagram is routed directly to the live entry");
+            assert_eq!(*generation, FIXTURE_GENERATION);
+            let plain = open_v1_short(
+                &mut wire[..meta.len],
+                issued_id.len(),
+                None,
+                false,
+                &RustlsPacketOpener(&keys.remote),
+            )
+            .unwrap();
+            assert_eq!(plain.number(), number);
+            assert_eq!(plain.payload(), [1, 0]);
             return;
         }
         let mut unavailable = LocalConnectionIds::new(0).unwrap();

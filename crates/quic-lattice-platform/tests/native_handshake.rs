@@ -524,6 +524,11 @@ fn authenticated_pending_route_cannot_promote_at_deadline() {
 }
 
 #[test]
+fn authenticated_handoff_converts_into_driver_route_and_reclaims_initial_storage() {
+    exercise_pending_route(fixture::PendingRouteCase::DriverHandoff);
+}
+
+#[test]
 fn pending_route_recovers_with_pto_without_receiving_an_initial_ack() {
     exercise_pending_route(fixture::PendingRouteCase::Probe);
 }
