@@ -21,9 +21,9 @@ pub use initial::{
 pub use initial::{ClientInitialError, FirstClientInitial, split_first_client_initial};
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use initial::{
-    HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError, InitialTlsConfig,
-    InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes, PendingIssuedInitial,
-    ReceivedHandshakeTls, ReceivedInitialTls, RecoveringHandshakeReceive,
+    HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError, InitialDriverWait,
+    InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
+    PendingIssuedInitial, ReceivedHandshakeTls, ReceivedInitialTls, RecoveringHandshakeReceive,
 };
 pub use initial::{
     InitialPath, InitialWait, OriginalInitialRoute, OriginalInitialRoutes,

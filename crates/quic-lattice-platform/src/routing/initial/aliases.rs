@@ -212,15 +212,8 @@ impl<T> OriginalInitialRoutes<T> {
         receive: Pin<&mut F>,
         retire: impl FnOnce(&mut Self, Instant) -> usize,
     ) -> InitialWait<F::Output> {
-        let Some(deadline) = self.next_deadline() else {
-            return InitialWait::Received(receive.await);
-        };
-        let now = clock.now();
-        if now >= deadline {
-            return InitialWait::Expired(retire(self, now));
-        }
-        match race(clock.sleep_until(deadline), receive).await {
-            Either::First(()) => InitialWait::Expired(retire(self, clock.now())),
+        match wait_until_receive(clock, receive, self.next_deadline()).await {
+            Either::First(now) => InitialWait::Expired(retire(self, now)),
             Either::Second(value) => InitialWait::Received(value),
         }
     }
@@ -467,5 +460,25 @@ impl<T> OriginalInitialRoutes<T> {
         });
         self.earliest = earliest;
         before - self.count
+    }
+}
+
+/// A ready receive is never thrown away. When the clock wins, use one
+/// observed instant for all timer effects from the same owner turn.
+pub(super) async fn wait_until_receive<F: Future + ?Sized>(
+    clock: &impl Clock,
+    receive: Pin<&mut F>,
+    deadline: Option<Instant>,
+) -> Either<Instant, F::Output> {
+    let Some(deadline) = deadline else {
+        return Either::Second(receive.await);
+    };
+    let now = clock.now();
+    if now >= deadline {
+        return Either::First(now);
+    }
+    match race(clock.sleep_until(deadline), receive).await {
+        Either::First(()) => Either::First(clock.now()),
+        Either::Second(value) => Either::Second(value),
     }
 }

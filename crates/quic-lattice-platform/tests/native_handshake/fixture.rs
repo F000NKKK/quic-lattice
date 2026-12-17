@@ -922,6 +922,8 @@ pub(super) enum PendingRouteCase {
     FrameRefusal,
     OutputBudget,
     OutputBudgetTimer,
+    DriverTimer,
+    DriverTimerAfterExpiry,
 }
 
 pub(super) async fn pending_initial_roundtrip(
@@ -1907,31 +1909,41 @@ pub(super) async fn pending_initial_roundtrip(
     }
     if matches!(
         case,
-        PendingRouteCase::OutputBudget | PendingRouteCase::OutputBudgetTimer
+        PendingRouteCase::OutputBudget
+            | PendingRouteCase::OutputBudgetTimer
+            | PendingRouteCase::DriverTimer
+            | PendingRouteCase::DriverTimerAfterExpiry
     ) {
         use quic_lattice_platform::routing::PendingLongTlsOutputError;
-        let OriginalInitialRoute::Pending(pending) = routes.lookup_mut(path, ORIGINAL_DCID, now)
-        else {
-            panic!("registered route after the verified ClientHello");
-        };
-        let session = pending.context_mut();
-        let original_history = session.history().ranges().to_vec();
-        assert!(matches!(
-            session.drain_long_tls_output(1),
-            Err(PendingLongTlsOutputError::RetentionBudget)
-        ));
-        assert!(session.tls().is_none());
-        assert_eq!(session.history().ranges(), original_history);
-        assert!(matches!(
-            session.drain_long_tls_output(4096),
-            Err(PendingLongTlsOutputError::Failed)
-        ));
-        assert!(matches!(
-            storage_pool.try_acquire(),
-            Err(PoolError::Exhausted)
-        ));
+        let driver_timer = matches!(
+            case,
+            PendingRouteCase::DriverTimer | PendingRouteCase::DriverTimerAfterExpiry
+        );
+        if !driver_timer {
+            let OriginalInitialRoute::Pending(pending) =
+                routes.lookup_mut(path, ORIGINAL_DCID, now)
+            else {
+                panic!("registered route after the verified ClientHello");
+            };
+            let session = pending.context_mut();
+            let original_history = session.history().ranges().to_vec();
+            assert!(matches!(
+                session.drain_long_tls_output(1),
+                Err(PendingLongTlsOutputError::RetentionBudget)
+            ));
+            assert!(session.tls().is_none());
+            assert_eq!(session.history().ranges(), original_history);
+            assert!(matches!(
+                session.drain_long_tls_output(4096),
+                Err(PendingLongTlsOutputError::Failed)
+            ));
+            assert!(matches!(
+                storage_pool.try_acquire(),
+                Err(PoolError::Exhausted)
+            ));
+        }
         use async_lattice::runtime::timer::Clock;
-        use quic_lattice_platform::routing::InitialWait;
+        use quic_lattice_platform::routing::{InitialDriverWait, InitialWait};
 
         use std::{
             cell::Cell,
@@ -1961,7 +1973,7 @@ pub(super) async fn pending_initial_roundtrip(
             }
         }
 
-        let delayed = case == PendingRouteCase::OutputBudgetTimer;
+        let delayed = case != PendingRouteCase::OutputBudget;
         let clock = Deadline(std::sync::Mutex::new((
             if delayed { now } else { expires },
             delayed,
@@ -1974,17 +1986,82 @@ pub(super) async fn pending_initial_roundtrip(
                 polls.set(polls.get() + 1);
                 socket_receive.as_mut().poll(cx)
             }));
-            assert!(matches!(
-                routes
-                    .wait_for_receive_with_issued(
-                        &clock,
-                        receive.as_mut(),
-                        &mut issued,
-                        same_generation
-                    )
-                    .await,
-                InitialWait::Expired(1)
-            ));
+            if driver_timer {
+                let probe = expires - Duration::from_secs(1);
+                assert!(matches!(
+                    routes
+                        .wait_for_receive_or_driver_deadline(
+                            &clock,
+                            receive.as_mut(),
+                            &mut issued,
+                            Some(probe),
+                            |_, _| panic!("earlier driver timer must not prune pending owners"),
+                        )
+                        .await,
+                    InitialDriverWait::Timer {
+                        expired_originals: 0,
+                        removed_hints: 0,
+                        driver_due: true
+                    }
+                ));
+                assert_eq!(clock.now(), probe);
+                assert_eq!(
+                    polls.get(),
+                    1,
+                    "socket was parked before the driver timer fired"
+                );
+                assert_eq!(routes.next_deadline(), Some(expires));
+                assert!(issued.lookup(&issued_id).is_some());
+                assert!(matches!(
+                    storage_pool.try_acquire(),
+                    Err(PoolError::Exhausted)
+                ));
+                let OriginalInitialRoute::Pending(owner) =
+                    routes.lookup(path, ORIGINAL_DCID, probe)
+                else {
+                    panic!("driver deadline prematurely retired original alias");
+                };
+                assert!(
+                    owner
+                        .context()
+                        .tls()
+                        .is_some_and(|tls| tls.is_handshaking())
+                );
+                let tied = case == PendingRouteCase::DriverTimer;
+                let driver = if tied {
+                    expires
+                } else {
+                    expires + Duration::from_secs(1)
+                };
+                assert!(matches!(
+                    routes
+                        .wait_for_receive_or_driver_deadline(
+                            &clock,
+                            receive.as_mut(),
+                            &mut issued,
+                            Some(driver),
+                            same_generation,
+                        )
+                        .await,
+                    InitialDriverWait::Timer {
+                        expired_originals: 1,
+                        removed_hints: 1,
+                        driver_due
+                    } if driver_due == tied
+                ));
+            } else {
+                assert!(matches!(
+                    routes
+                        .wait_for_receive_with_issued(
+                            &clock,
+                            receive.as_mut(),
+                            &mut issued,
+                            same_generation
+                        )
+                        .await,
+                    InitialWait::Expired(1)
+                ));
+            }
             assert_eq!(polls.get(), usize::from(delayed));
             assert_eq!(clock.now(), expires);
             assert!(issued.lookup(&issued_id).is_none());
@@ -1994,13 +2071,30 @@ pub(super) async fn pending_initial_roundtrip(
                 storage_address
             );
             tx.send_to(b"after deadline", path.local).await.unwrap();
-            let InitialWait::Received(result) = routes
-                .wait_for_receive_with_issued(&clock, receive.as_mut(), &mut issued, |_, _| {
-                    panic!("no hint scan for ordinary receive")
-                })
-                .await
-            else {
-                panic!("same receive must finish after timeout")
+            let result = if driver_timer {
+                let InitialDriverWait::Received(result) = routes
+                    .wait_for_receive_or_driver_deadline(
+                        &clock,
+                        receive.as_mut(),
+                        &mut issued,
+                        None,
+                        |_, _| panic!("no hint scan for ordinary receive"),
+                    )
+                    .await
+                else {
+                    panic!("same receive must finish after both timers");
+                };
+                result
+            } else {
+                let InitialWait::Received(result) = routes
+                    .wait_for_receive_with_issued(&clock, receive.as_mut(), &mut issued, |_, _| {
+                        panic!("no hint scan for ordinary receive")
+                    })
+                    .await
+                else {
+                    panic!("same receive must finish after timeout")
+                };
+                result
             };
             let received = result.unwrap();
             assert_eq!(received.peer, path.peer);

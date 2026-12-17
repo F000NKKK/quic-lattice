@@ -231,9 +231,9 @@ pub use session::{
 };
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 pub use socket_receive::{
-    HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError, InitialTlsConfig,
-    InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes, PendingIssuedInitial,
-    ReceivedHandshakeTls, ReceivedInitialTls, RecoveringHandshakeReceive,
+    HandshakeReceive, HandshakeTlsDatagram, HandshakeTlsDispatchError, InitialDriverWait,
+    InitialTlsConfig, InitialTlsDatagram, InitialTlsDispatchError, PendingInitialTlsRoutes,
+    PendingIssuedInitial, ReceivedHandshakeTls, ReceivedInitialTls, RecoveringHandshakeReceive,
 };
 #[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
 mod admission;

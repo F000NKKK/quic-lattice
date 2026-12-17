@@ -52,6 +52,13 @@ The pending TLS owner can use `wait_for_receive_with_issued` to retire expired
 original aliases and their pending issued hints together, keeping the same
 pinned receive. It does not touch the live issued-CID index.
 
+The same socket loop can call `wait_for_receive_or_driver_deadline` with its
+earliest loss, probe or other driver deadline. One timer turn reports expired
+aliases and whether the driver deadline is due, before the driver acts on
+recovery. A probe that wakes before expiry preserves the pending owner, and
+the receive remains pinned for the next turn. The driver still selects its
+deadlines, owns recovery actions, and sends packets.
+
 Once TLS completes, `promote_issued_initial_tls` uses that issued hint and
 the same generation to move TLS state to reserved live storage. It returns
 the handshake permit and removes the original alias and all its pending

@@ -538,6 +538,16 @@ fn pending_route_timer_reclaims_issued_hint_without_losing_a_parked_read() {
     exercise_pending_route(fixture::PendingRouteCase::OutputBudgetTimer);
 }
 
+#[test]
+fn pending_route_driver_deadline_then_expiry_reuses_native_udp_read() {
+    exercise_pending_route(fixture::PendingRouteCase::DriverTimer);
+}
+
+#[test]
+fn pending_route_expiry_does_not_dispatch_a_later_driver_deadline() {
+    exercise_pending_route(fixture::PendingRouteCase::DriverTimerAfterExpiry);
+}
+
 fn exercise_pending_route(case: fixture::PendingRouteCase) {
     let mut runtime = Runtime::new().unwrap();
     let sockets = NativeProvider::new(runtime.handle().reactor().clone());

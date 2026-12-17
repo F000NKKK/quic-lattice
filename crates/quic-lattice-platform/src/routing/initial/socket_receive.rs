@@ -1,4 +1,4 @@
-use async_lattice::runtime::timer::Clock;
+use async_lattice::runtime::{race::Either, timer::Clock};
 use core::{fmt, future::Future, pin::Pin};
 use std::time::Instant;
 
@@ -14,12 +14,29 @@ use crate::packet::{
 };
 use crate::routing::route_existing_v1_long;
 
+use super::aliases::wait_until_receive;
 use super::{
     BufferedPendingInitialTls, InitialAdmissionError, InitialDatagram, InitialHandshakeSlots,
     InitialPath, InitialWait, OpenClientInitialError, OriginalInitialRoute, OriginalInitialRoutes,
     PendingInitial, PendingInitialTlsError, PromoteInitialRouteError, RegisterInitialRouteError,
     RoutedInitialMut, StartInitialTlsError, TakeInitialRouteError, split_client_initial,
 };
+
+/// One turn of a socket owner that also drives connection timers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialDriverWait<T> {
+    /// Output of the same caller-owned receive, including any transport error.
+    Received(T),
+    /// The clock won. All elapsed original aliases were retired before return.
+    Timer {
+        /// Original Initial owners retired in this turn.
+        expired_originals: usize,
+        /// Pending issued-CID hints removed while reclaiming the aliases.
+        removed_hints: usize,
+        /// The supplied driver deadline is due at the observed time.
+        driver_due: bool,
+    },
+}
 
 /// Dedicated storage and policy values for a tag-verified, newly admitted Initial.
 pub struct InitialTlsConfig<'server, S> {
@@ -316,6 +333,40 @@ impl<S: ReceiveWindowStorage, T> PendingInitialTlsRoutes<S, T> {
             routes.evict_expired_issued(now, issued, is_current).0
         })
         .await
+    }
+
+    /// Race the next pending admission expiry and a caller-selected driver
+    /// deadline (for example, loss detection or PTO) against one pinned
+    /// receive. Reclaim expired aliases before returning a timer event; if
+    /// both deadlines are due the same result reports both. The driver owns
+    /// all recovery actions and must recompute its deadline after progress.
+    /// No socket is opened and the existing receive remains reusable until
+    /// it returns an output.
+    pub async fn wait_for_receive_or_driver_deadline<F: Future + ?Sized, const WIDTH: usize, G>(
+        &mut self,
+        clock: &impl Clock,
+        receive: Pin<&mut F>,
+        issued: &mut LocalConnectionIds<PendingIssuedInitial<G>, WIDTH>,
+        driver_deadline: Option<Instant>,
+        is_current: impl FnMut(&T, &G) -> bool,
+    ) -> InitialDriverWait<F::Output> {
+        let deadline = self
+            .next_deadline()
+            .into_iter()
+            .chain(driver_deadline)
+            .min();
+        match wait_until_receive(clock, receive, deadline).await {
+            Either::Second(value) => InitialDriverWait::Received(value),
+            Either::First(now) => {
+                let (expired_originals, removed_hints) =
+                    self.evict_expired_issued(now, issued, is_current);
+                InitialDriverWait::Timer {
+                    expired_originals,
+                    removed_hints,
+                    driver_due: driver_deadline.is_some_and(|deadline| deadline <= now),
+                }
+            }
+        }
     }
 
     /// Receive a Handshake sent to the pending owner's issued CID. Check packet
