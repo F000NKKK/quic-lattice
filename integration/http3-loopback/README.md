@@ -16,10 +16,12 @@ the original question and the test A record for `example.com`.
 
 The DoQ fixture negotiates ALPN `doq` on native loopback with the same
 certificate trust, then sends two length-prefixed DNS queries with zero IDs
-on client-initiated bidirectional streams 0 and 4. Stream 4 completes before
-stream 0 while the latter is waiting for its fragmented prefix; both queries
-and answers keep their own payload and FIN. There are no HTTP control streams
-in this exchange.
+on client-initiated bidirectional streams 0 and 4. The first authenticated
+fragment waits for receive storage in the route's single slot. The receiver
+resumes that same datagram without reading it again and returns its lease.
+Stream 4 completes before stream 0 while the latter waits for its fragmented
+prefix; both queries and answers keep their own payload and FIN. There are no
+HTTP control streams in this exchange.
 
 The fixtures drive the existing TLS, packet, flow-credit and stream primitives
 explicitly. It does not expose a QUIC connection provider or a DNS resolver

@@ -3,9 +3,12 @@
     any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc")
 ))]
 
-use std::time::{Duration, Instant};
+use std::{
+    alloc::Layout,
+    time::{Duration, Instant},
+};
 
-use async_lattice::native::Runtime;
+use async_lattice::{io::OwnedBuffer, native::Runtime};
 use http_lattice_http3_wire::{
     ControlOpening, ControlSettings, DATA_FRAME, FrameHeader, FrameRef, HEADERS_FRAME,
     UnidirectionalType,
@@ -13,12 +16,15 @@ use http_lattice_http3_wire::{
     qpack::{self, Field},
 };
 use http_lattice_model::Method;
+use mem_materia::native::{PoolLease, SlabPool};
 use quic_lattice_model::{
-    ConnectionReceive, ConnectionSend, Direction, EndpointRole, PacketNumber, PacketNumberWidth,
-    StreamId, StreamOpening, VarInt,
+    AckHistory, BufferedConnectionReceive, ConnectionReceive, ConnectionSend,
+    ConnectionTermination, Direction, EndpointRole, PacketNumber, PacketNumberWidth,
+    ReceiveWindowStorage, StreamId, StreamOpening, VarInt,
 };
 use quic_lattice_platform::packet::{
-    RustlsPacketOpener, RustlsPacketSealer, ShortHeader, open_v1_short, seal_v1_short_in_place,
+    OwnedShortAdmission, RetainedPeerReceiveSlot, RustlsPacketOpener, RustlsPacketSealer,
+    ShortDispatch, ShortHeader, receive_v1_short_owned, seal_v1_short_in_place,
 };
 use quic_lattice_wire::{FrameRef as QuicFrame, StreamFrameEncoder, decode_initial_credit};
 use transport_lattice::{
@@ -58,7 +64,10 @@ struct Path<'a, S> {
     tx: &'a S,
     rx: &'a S,
     send: ConnectionSend,
-    largest: Option<PacketNumber>,
+    history: AckHistory<4>,
+    incoming: SlabPool,
+    retained: RetainedPeerReceiveSlot<PoolLease>,
+    termination: ConnectionTermination,
     next: u64,
     server: bool,
 }
@@ -78,20 +87,38 @@ impl<'a, S: UdpSocket> Path<'a, S> {
             tx,
             rx,
             send,
-            largest: None,
+            history: AckHistory::new(),
+            incoming: SlabPool::new(Layout::from_size_align(1400, 64).unwrap(), 1).unwrap(),
+            retained: RetainedPeerReceiveSlot::new(),
+            termination: ConnectionTermination::Open,
             next: 0,
             server,
         }
     }
 
-    async fn transmit(
+    async fn transmit<W: ReceiveWindowStorage>(
         &mut self,
-        receive: &mut ConnectionReceive<'_>,
+        receive: &mut BufferedConnectionReceive<W>,
         id: StreamId,
         offset: usize,
         source: &[u8],
         fin: bool,
     ) {
+        let dispatch = self.exchange(id, offset, source, fin).await;
+        assert_eq!(
+            dispatch.apply_receive_frames(receive).unwrap(),
+            source.len()
+        );
+    }
+
+    async fn exchange(
+        &mut self,
+        id: StreamId,
+        offset: usize,
+        source: &[u8],
+        fin: bool,
+    ) -> ShortDispatch<PoolLease> {
+        assert!(self.retained.can_admit());
         let header =
             ShortHeader::new(self.to.source, PacketNumberWidth::Two, false, false).unwrap();
         let offset = VarInt::new(offset as u64).unwrap();
@@ -122,21 +149,23 @@ impl<'a, S: UdpSocket> Path<'a, S> {
         permit.commit();
         self.next += 1;
 
-        let mut input = [0; 1400];
-        let meta = self.rx.recv_from(&mut input).await.unwrap();
+        let mut lease = self.incoming.try_acquire().unwrap();
+        let meta = self.rx.recv_from(lease.as_mut()).await.unwrap();
         assert_eq!(meta.peer, self.tx.local_addr().unwrap());
         assert!(!meta.truncated);
-        let packet = open_v1_short(
-            &mut input[..meta.len],
-            self.to.source.len(),
-            self.largest,
+        let mut input = OwnedBuffer::new(lease);
+        input.retain(0..meta.len).unwrap();
+        let OwnedShortAdmission::New(packet) = receive_v1_short_owned(
+            input,
+            self.to.source,
+            &mut self.history,
             false,
             &RustlsPacketOpener(&self.to.application.as_ref().unwrap().remote),
         )
-        .unwrap();
-        assert_eq!(packet.destination_id(), self.to.source);
+        .unwrap() else {
+            panic!("expected an authenticated fresh packet");
+        };
         assert_eq!(packet.number(), number);
-        self.largest = Some(packet.number());
         let mut frames = packet.payload();
         if handshake_done {
             let (done, rest) = QuicFrame::parse(frames).unwrap();
@@ -157,7 +186,14 @@ impl<'a, S: UdpSocket> Path<'a, S> {
         };
         assert_eq!((got, start, end), (id, offset, fin));
         assert!(remaining.is_empty());
-        assert_eq!(receive.receive(got, start, data, end), Ok(source.len()));
+        assert_eq!(data, source);
+        packet
+            .dispatch_termination(
+                &mut self.termination,
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+            .unwrap()
     }
 }
 

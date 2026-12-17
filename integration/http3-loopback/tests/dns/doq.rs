@@ -1,3 +1,10 @@
+use mem_materia::native::PoolError;
+use quic_lattice_model::{
+    BufferedConnectionReceive, ConnectionReceiveError, ContiguousReceiveStorage,
+    PeerReceiveRegistrationError, ReceiveWindowStorage, VarInt,
+};
+use quic_lattice_platform::packet::ShortPeerReceiveError;
+
 use super::{
     ANSWER, ConnectionReceive, ConnectionSend, Direction, Duration, EndpointRole, Instant,
     NativeProvider, Path, QUERY, Runtime, StreamId, StreamOpening, UdpBind, authenticate,
@@ -24,7 +31,11 @@ fn framed(message: &[u8], second: bool) -> Vec<u8> {
     wire
 }
 
-fn consume_dns(receive: &mut ConnectionReceive<'_>, id: StreamId, expected: &[u8]) {
+fn consume_dns<W: ReceiveWindowStorage>(
+    receive: &mut BufferedConnectionReceive<W>,
+    id: StreamId,
+    expected: &[u8],
+) {
     let bytes = receive.stream(id).unwrap().front();
     assert_eq!(
         u16::from_be_bytes(bytes[..2].try_into().unwrap()) as usize,
@@ -86,31 +97,97 @@ fn doq_zero_id_exchanges_complete_independently_on_authenticated_native_udp() {
                 ConnectionSend::new(server_credit.max_data, 2),
                 true,
             );
-            let mut requests = ConnectionReceive::new(client_credit.max_data, 2);
+            let mut requests = BufferedConnectionReceive::new(client_credit.max_data, 2);
             let mut responses = ConnectionReceive::new(server_credit.max_data, 2);
-            let (mut c0, mut c1, mut s0, mut s1) = ([0; 128], [0; 128], [0; 128], [0; 128]);
-            let (mut mc0, mut mc1, mut ms0, mut ms1) = ([0; 16], [0; 16], [0; 16], [0; 16]);
-            for (id, req, req_map, reply, reply_map) in [
-                (first, &mut c0, &mut mc0, &mut s0, &mut ms0),
-                (second, &mut c1, &mut mc1, &mut s1, &mut ms1),
-            ] {
+            let (mut s0, mut s1) = ([0; 128], [0; 128]);
+            let (mut ms0, mut ms1) = ([0; 16], [0; 16]);
+            for (id, reply, reply_map) in [(first, &mut s0, &mut ms0), (second, &mut s1, &mut ms1)]
+            {
                 let client_limit = client_credit.send_limit(id, EndpointRole::Server).unwrap();
                 let server_limit = server_credit.send_limit(id, EndpointRole::Client).unwrap();
                 tx.send.register(id, client_limit).unwrap();
                 rx.send.register(id, server_limit).unwrap();
-                requests.register(id, req, req_map, client_limit).unwrap();
                 responses
                     .register(id, reply, reply_map, server_limit)
                     .unwrap();
             }
+            let mut incoming = StreamOpening::new(
+                EndpointRole::Client,
+                Direction::Bidirectional,
+                client_credit.streams_bidi,
+            )
+            .unwrap();
+            let mut uni = StreamOpening::new(
+                EndpointRole::Client,
+                Direction::Unidirectional,
+                client_credit.streams_uni,
+            )
+            .unwrap();
+            let storage = || ContiguousReceiveStorage::new([0; 144], 128).unwrap();
             let first_request = framed(QUERY, false);
             let second_request = framed(QUERY, true);
             let first_answer = framed(ANSWER, false);
             let second_answer = framed(ANSWER, true);
             assert_ne!(first_request, second_request);
             assert_ne!(first_answer, second_answer);
-            tx.transmit(&mut requests, first, 3, &first_request[3..], true)
-                .await;
+            let original_lease = tx.incoming.try_acquire().unwrap().as_ref().as_ptr();
+            let mut cursor = tx
+                .exchange(first, 3, &first_request[3..], true)
+                .await
+                .into_retained_peer_receive()
+                .unwrap();
+            assert!(matches!(
+                cursor.apply(
+                    &mut requests,
+                    EndpointRole::Server,
+                    client_credit,
+                    &mut incoming,
+                    &mut uni,
+                    |_| None
+                ),
+                Err(ShortPeerReceiveError::Registration(
+                    PeerReceiveRegistrationError::Receive(ConnectionReceiveError::Capacity)
+                ))
+            ));
+            assert_eq!(incoming.opened_count(), VarInt::ZERO);
+            assert_eq!(requests.used(), VarInt::ZERO);
+            assert!(tx.retained.try_park(cursor).is_ok());
+            assert!(matches!(
+                tx.incoming.try_acquire(),
+                Err(PoolError::Exhausted)
+            ));
+            assert_eq!(
+                tx.retained
+                    .pending_mut()
+                    .unwrap()
+                    .apply(
+                        &mut requests,
+                        EndpointRole::Server,
+                        client_credit,
+                        &mut incoming,
+                        &mut uni,
+                        |id| {
+                            assert_eq!(id, first);
+                            Some(storage())
+                        }
+                    )
+                    .unwrap(),
+                first_request.len() - 3
+            );
+            drop(tx.retained.take().unwrap());
+            assert_eq!(
+                tx.incoming.try_acquire().unwrap().as_ref().as_ptr(),
+                original_lease
+            );
+            requests
+                .register_peer_storage(
+                    second,
+                    storage(),
+                    EndpointRole::Server,
+                    client_credit,
+                    &mut incoming,
+                )
+                .unwrap();
             assert!(requests.stream(first).unwrap().front().is_empty());
             assert!(!requests.stream(first).unwrap().is_finished());
             tx.transmit(&mut requests, second, 0, &second_request, true)
