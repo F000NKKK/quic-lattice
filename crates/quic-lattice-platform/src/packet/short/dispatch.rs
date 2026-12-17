@@ -3,8 +3,9 @@
 use core::{fmt, ops::Range, time::Duration};
 
 use quic_lattice_model::{
-    BufferedConnectionReceive, ConnectionReceiveError, ConnectionTermination, PathChallenges,
-    PathProof, ReceiveWindowStorage,
+    BufferedConnectionReceive, ConnectionReceiveError, ConnectionTermination, Direction,
+    EndpointRole, InitialCredit, PathChallenges, PathProof, PeerReceiveRegistrationError,
+    ReceiveWindowStorage, StreamId, StreamOpening,
 };
 use quic_lattice_wire::{
     CloseKind, ConnectionCloseRef, FrameError, FrameRef, PathProbe, StreamControl,
@@ -46,6 +47,39 @@ impl fmt::Display for ShortStreamReceiveError {
 
 impl std::error::Error for ShortStreamReceiveError {}
 
+/// Rejection while installing or applying an authenticated peer receive direction.
+#[derive(Debug)]
+pub enum ShortPeerReceiveError {
+    /// The peer stream could not be admitted or its receive storage was unavailable.
+    Registration(PeerReceiveRegistrationError),
+    /// The frame could not be decoded or applied to the receive state.
+    Stream(ShortStreamReceiveError),
+}
+
+impl From<ShortStreamReceiveError> for ShortPeerReceiveError {
+    fn from(error: ShortStreamReceiveError) -> Self {
+        Self::Stream(error)
+    }
+}
+
+impl fmt::Display for ShortPeerReceiveError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Registration(error) => fmt::Display::fmt(error, out),
+            Self::Stream(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for ShortPeerReceiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Registration(error) => Some(error),
+            Self::Stream(error) => Some(error),
+        }
+    }
+}
+
 impl<B: AsRef<[u8]>> ShortDispatch<B> {
     /// From the authenticated application disposition, apply STREAM and
     /// RESET_STREAM to already registered receive directions in wire order.
@@ -61,6 +95,52 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
         &self,
         receiver: &mut BufferedConnectionReceive<S>,
     ) -> Result<usize, ShortStreamReceiveError> {
+        self.apply_receive_frames_with(receiver, |_, _| Ok(()))
+    }
+
+    /// Admit a new peer receive direction from the authenticated STREAM or
+    /// RESET_STREAM that names it, then apply that frame. Existing directions
+    /// bypass admission. Supply this endpoint's advertised initial byte credit
+    /// and its two peer opening counters, initialized from the local parameters.
+    ///
+    /// The allocator receives the parsed stream ID only after stream class
+    /// and metadata limits pass. It may decline local storage without opening
+    /// the stream or accounting the refused frame. Terminal packets never
+    /// acquire storage. Earlier frames are not rolled back; the driver must
+    /// handle a failure before publishing reads. For transient storage refusal,
+    /// retain this disposition rather than admitting the UDP packet again.
+    pub fn apply_peer_receive_frames<S: ReceiveWindowStorage>(
+        &self,
+        receiver: &mut BufferedConnectionReceive<S>,
+        local: EndpointRole,
+        advertised: InitialCredit,
+        peer_bidi: &mut StreamOpening,
+        peer_uni: &mut StreamOpening,
+        mut acquire: impl FnMut(StreamId) -> Option<S>,
+    ) -> Result<usize, ShortPeerReceiveError> {
+        self.apply_receive_frames_with(receiver, |receiver, id| {
+            if receiver.stream(id).is_some() {
+                return Ok(());
+            }
+            let opening = match id.direction() {
+                Direction::Bidirectional => &mut *peer_bidi,
+                Direction::Unidirectional => &mut *peer_uni,
+            };
+            receiver
+                .register_peer_storage_with(id, local, advertised, opening, || acquire(id))
+                .map_err(ShortPeerReceiveError::Registration)
+        })
+    }
+
+    fn apply_receive_frames_with<S, E>(
+        &self,
+        receiver: &mut BufferedConnectionReceive<S>,
+        mut prepare: impl FnMut(&mut BufferedConnectionReceive<S>, StreamId) -> Result<(), E>,
+    ) -> Result<usize, E>
+    where
+        S: ReceiveWindowStorage,
+        E: From<ShortStreamReceiveError>,
+    {
         let Self::Application(packet) = self else {
             return Ok(0);
         };
@@ -76,6 +156,7 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
                     data,
                     fin,
                 } => {
+                    prepare(receiver, id)?;
                     added += receiver
                         .receive(id, offset, data, fin)
                         .map_err(ShortStreamReceiveError::Receive)?;
@@ -85,6 +166,7 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
                     code,
                     final_size,
                 }) => {
+                    prepare(receiver, id)?;
                     receiver
                         .reset(id, final_size, code)
                         .map_err(ShortStreamReceiveError::Receive)?;

@@ -73,6 +73,8 @@ Drivers can use `read_into` on a registered receive direction to distinguish dat
 
 After verifying a peer opening frame, the driver can register a receive direction with `register_peer`. It validates the class and cumulative stream count, uses locally advertised byte credit, and advances the opening watermark only once storage is installed.
 
+Use `ShortDispatch::apply_peer_receive_frames` when the driver owns stream storage: it admits the ID from the authenticated STREAM or RESET_STREAM, then applies the frame. A temporarily occupied pool can be retried on the retained disposition without admitting the UDP packet again.
+
 A driver can retain receive state without borrowing its own fields: `BufferedConnectionReceive` accepts the existing owned receive-window storage, including a pool lease. Borrowed `ConnectionReceive` still uses the same implementation.
 
 An admitted owned short packet can apply termination before handing any

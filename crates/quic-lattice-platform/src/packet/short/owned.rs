@@ -474,6 +474,108 @@ mod receive_tests {
     }
 
     #[test]
+    fn opening_peer_streams_lends_the_wire_id_and_retries_without_another_admission() {
+        use quic_lattice_model::{
+            BufferedConnectionReceive, Direction, EndpointRole, InitialCredit,
+            PeerReceiveRegistrationError, StreamOpening,
+        };
+
+        let number = |x| VarInt::new(x).unwrap();
+        let bidi = StreamId::new(0).unwrap();
+        let uni = StreamId::new(2).unwrap();
+        let local = EndpointRole::Server;
+        let peer = EndpointRole::Client;
+        let offered = InitialCredit {
+            max_data: number(8),
+            bidi_remote: number(4),
+            uni: number(3),
+            streams_bidi: number(2),
+            streams_uni: number(1),
+            ..Default::default()
+        };
+        let mut bidi_open =
+            StreamOpening::new(peer, Direction::Bidirectional, offered.streams_bidi).unwrap();
+        let mut uni_open =
+            StreamOpening::new(peer, Direction::Unidirectional, offered.streams_uni).unwrap();
+        let mut receiver = BufferedConnectionReceive::new(offered.max_data, 2);
+        let mut termination = ConnectionTermination::Open;
+        let timeout = Duration::from_secs(1);
+        // A one-byte bidi frame followed by a receive-only stream opened by RESET.
+        let first = admitted(b"\x0a\x00\x01x\x04\x02\x07\x02")
+            .dispatch_termination(&mut termination, Duration::ZERO, timeout)
+            .unwrap();
+        let mut bd = [0; 4];
+        let mut bm = [0; 1];
+        let mut ld = [0; 3];
+        let mut lm = [0; 1];
+        let mut first_storage = Some((&mut bd[..], &mut bm[..]));
+        assert!(matches!(
+            first.apply_peer_receive_frames(
+                &mut receiver,
+                local,
+                offered,
+                &mut bidi_open,
+                &mut uni_open,
+                |id| {
+                    if id == bidi {
+                        first_storage.take()
+                    } else {
+                        assert_eq!(id, uni);
+                        None
+                    }
+                }
+            ),
+            Err(super::super::ShortPeerReceiveError::Registration(
+                PeerReceiveRegistrationError::Receive(ConnectionReceiveError::Capacity)
+            ))
+        ));
+        assert_eq!(receiver.used(), number(1));
+        assert_eq!(bidi_open.opened_count(), number(1));
+        assert_eq!(uni_open.opened_count(), VarInt::ZERO);
+        assert!(receiver.stream(uni).is_none());
+        let mut second_storage = Some((&mut ld[..], &mut lm[..]));
+        assert_eq!(
+            first
+                .apply_peer_receive_frames(
+                    &mut receiver,
+                    local,
+                    offered,
+                    &mut bidi_open,
+                    &mut uni_open,
+                    |id| {
+                        assert_eq!(id, uni);
+                        second_storage.take()
+                    }
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(receiver.stream(bidi).unwrap().front(), b"x");
+        assert_eq!(receiver.stream(uni).unwrap().reset_code().unwrap().get(), 7);
+        assert_eq!(uni_open.opened_count(), number(1));
+        assert_eq!(receiver.used(), number(3));
+
+        let closed = admitted(b"\x0a\x04\x01y\x1d\x00\x00")
+            .dispatch_termination(&mut termination, Duration::ZERO, timeout)
+            .unwrap();
+        assert_eq!(
+            closed
+                .apply_peer_receive_frames(
+                    &mut receiver,
+                    local,
+                    offered,
+                    &mut bidi_open,
+                    &mut uni_open,
+                    |_| panic!("terminal packet must not acquire storage")
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(bidi_open.opened_count(), number(1));
+        assert_eq!(receiver.used(), number(3));
+    }
+
+    #[test]
     fn read_admission_honors_peer_close_and_stream_reset_without_false_eof() {
         let id = StreamId::new(0).unwrap();
         let limit = VarInt::new(8).unwrap();

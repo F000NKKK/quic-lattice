@@ -1957,6 +1957,12 @@ pub(super) async fn pending_initial_roundtrip(
                 advertised.streams_bidi,
             )
             .unwrap();
+            let mut uni_openings = quic_lattice_model::StreamOpening::new(
+                quic_lattice_model::EndpointRole::Client,
+                quic_lattice_model::Direction::Unidirectional,
+                advertised.streams_uni,
+            )
+            .unwrap();
             let id = quic_lattice_model::StreamId::new(0).unwrap();
             let mut receive =
                 quic_lattice_model::BufferedConnectionReceive::new(advertised.max_data, 2);
@@ -2049,43 +2055,51 @@ pub(super) async fn pending_initial_roundtrip(
                             // local storage is momentarily held by another owner.
                             let occupied = stream_pool.try_acquire().unwrap();
                             assert!(matches!(
-                                receive.register_peer_storage_with(
-                                    id,
+                                dispatch.apply_peer_receive_frames(
+                                    &mut receive,
                                     quic_lattice_model::EndpointRole::Server,
                                     advertised,
                                     &mut openings,
-                                    || stream_pool.try_acquire().ok().and_then(|lease| {
-                                        ContiguousReceiveStorage::new(lease, 8)
-                                    }),
+                                    &mut uni_openings,
+                                    |incoming| {
+                                        assert_eq!(incoming, id);
+                                        stream_pool.try_acquire().ok().and_then(|lease| {
+                                            ContiguousReceiveStorage::new(lease, 8)
+                                        })
+                                    },
                                 ),
-                                Err(quic_lattice_model::PeerReceiveRegistrationError::Receive(
-                                    quic_lattice_model::ConnectionReceiveError::Capacity
+                                Err(quic_lattice_platform::packet::ShortPeerReceiveError::Registration(
+                                    quic_lattice_model::PeerReceiveRegistrationError::Receive(
+                                        quic_lattice_model::ConnectionReceiveError::Capacity
+                                    )
                                 ))
                             ));
                             assert!(receive.stream(id).is_none());
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
                             assert_eq!(receive.used(), VarInt::ZERO);
                             drop(occupied);
-                            receive
-                                .register_peer_storage_with(
-                                    id,
-                                    quic_lattice_model::EndpointRole::Server,
-                                    advertised,
-                                    &mut openings,
-                                    || {
-                                        let lease = stream_pool.try_acquire().unwrap();
-                                        assert_eq!(lease.as_ref().as_ptr(), stream_address);
-                                        ContiguousReceiveStorage::new(lease, 8)
-                                    },
-                                )
-                                .unwrap();
                         }
+                        let new_bytes = dispatch
+                            .apply_peer_receive_frames(
+                                &mut receive,
+                                quic_lattice_model::EndpointRole::Server,
+                                advertised,
+                                &mut openings,
+                                &mut uni_openings,
+                                |incoming| {
+                                    assert_eq!(incoming, id);
+                                    assert_eq!(index, 0, "registered stream keeps its buffer");
+                                    let lease = stream_pool.try_acquire().unwrap();
+                                    assert_eq!(lease.as_ref().as_ptr(), stream_address);
+                                    ContiguousReceiveStorage::new(lease, 8)
+                                },
+                            )
+                            .unwrap();
                         assert!(matches!(
                             stream_pool.try_acquire(),
                             Err(PoolError::Exhausted)
                         ));
                         assert_eq!(openings.opened_count(), VarInt::new(1).unwrap());
-                        let new_bytes = dispatch.apply_receive_frames(&mut receive).unwrap();
                         assert_eq!(new_bytes, index + 1);
                         let stream = receive.stream(id).unwrap();
                         assert_eq!(stream.final_size(), VarInt::new(3));
