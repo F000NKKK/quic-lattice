@@ -1959,7 +1959,7 @@ pub(super) async fn pending_initial_roundtrip(
             .unwrap();
             let id = quic_lattice_model::StreamId::new(0).unwrap();
             let mut receive =
-                quic_lattice_model::BufferedConnectionReceive::new(advertised.max_data, 1);
+                quic_lattice_model::BufferedConnectionReceive::new(advertised.max_data, 2);
             let mut termination = quic_lattice_model::ConnectionTermination::Open;
             let header =
                 ShortHeader::new(&issued_id, PacketNumberWidth::Two, false, false).unwrap();
@@ -2082,6 +2082,7 @@ pub(super) async fn pending_initial_roundtrip(
                         } else {
                             assert_eq!(stream.front(), b"dns");
                         }
+                        assert!(!receive.release_terminal_storage(id));
                         assert!(matches!(
                             storage_pool.try_acquire(),
                             Err(PoolError::Exhausted)
@@ -2115,6 +2116,72 @@ pub(super) async fn pending_initial_roundtrip(
                 stream_pool.try_acquire(),
                 Err(PoolError::Exhausted)
             ));
+            assert!(receive.release_terminal_storage(id));
+            let other = quic_lattice_model::StreamId::new(4).unwrap();
+            // The new stream and the original stream's valid late FIN arrive on
+            // the same authenticated route with fresh packet numbers.
+            for (pn, frame) in [(2, b"\x0b\x04\x02ok".as_slice()), (3, frames[0])] {
+                let mut wire = [0; 128];
+                wire[start..start + frame.len()].copy_from_slice(frame);
+                let length = seal_v1_short_in_place(
+                    &header,
+                    PacketNumber::new(pn).unwrap(),
+                    frame.len(),
+                    &mut wire,
+                    &RustlsPacketSealer(&client_application.local),
+                )
+                .unwrap();
+                tx.send_to(&wire[..length], path.local).await.unwrap();
+                let mut lease = storage_pool.try_acquire().unwrap();
+                let meta = rx.recv_from(lease.as_mut()).await.unwrap();
+                let mut datagram = OwnedBuffer::new(lease);
+                datagram.retain(0..meta.len).unwrap();
+                let admitted = receive_routed_v1_short_owned_mut(
+                    &mut established,
+                    datagram,
+                    meta.truncated,
+                    |route| {
+                        (meta.peer == route.3).then_some(ShortReceiveContext {
+                            history: &mut route.4,
+                            expected_phase: false,
+                            protection: &route.2.remote,
+                        })
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                let OwnedShortAdmission::New(packet) = admitted.admission else {
+                    panic!("fresh packet on live route");
+                };
+                let dispatch = packet
+                    .dispatch_termination(&mut termination, Duration::ZERO, Duration::from_secs(1))
+                    .unwrap();
+                if pn == 2 {
+                    let lease = stream_pool.try_acquire().unwrap();
+                    assert_eq!(lease.as_ref().as_ptr(), stream_address);
+                    receive
+                        .register_peer_storage(
+                            other,
+                            ContiguousReceiveStorage::new(lease, 8).unwrap(),
+                            quic_lattice_model::EndpointRole::Server,
+                            advertised,
+                            &mut openings,
+                        )
+                        .unwrap();
+                }
+                assert_eq!(
+                    dispatch.apply_receive_frames(&mut receive).unwrap(),
+                    if pn == 2 { 2 } else { 0 }
+                );
+            }
+            assert_eq!(openings.opened_count(), VarInt::new(2).unwrap());
+            assert_eq!(receive.used(), VarInt::new(5).unwrap());
+            assert_eq!(
+                receive.read_into(id, &mut bytes),
+                Ok(quic_lattice_model::StreamRead::Finished)
+            );
+            assert_eq!(receive.stream(other).unwrap().front(), b"ok");
+            assert!(!receive.release_terminal_storage(other));
             drop(receive);
             assert_eq!(
                 stream_pool.try_acquire().unwrap().as_ref().as_ptr(),

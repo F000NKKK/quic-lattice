@@ -56,7 +56,7 @@ pub type StreamReceive<'a> = BufferedStreamReceive<(&'a mut [u8], &'a mut [u8])>
 /// The caller still handles connection credit, stream roles and limits,
 /// and windows advertised to the peer. Feed only admitted frames. The backing buffer and bitmap are provided by the caller.
 pub struct BufferedStreamReceive<S> {
-    window: BufferedReceiveWindow<S>,
+    window: Option<BufferedReceiveWindow<S>>,
     limit: VarInt,
     highest: VarInt,
     final_size: Option<VarInt>,
@@ -74,7 +74,7 @@ impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
     /// Starts a stream using the supplied borrowed or owned receive storage.
     pub fn with_storage(storage: S, limit: VarInt) -> Option<Self> {
         Some(Self {
-            window: BufferedReceiveWindow::with_storage(storage)?,
+            window: Some(BufferedReceiveWindow::with_storage(storage)?),
             limit,
             highest: VarInt::ZERO,
             final_size: None,
@@ -104,7 +104,12 @@ impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
 
     /// True only when the application has consumed all bytes through FIN.
     pub fn is_finished(&self) -> bool {
-        self.reset.is_none() && self.final_size == Some(self.window.next_offset())
+        self.reset.is_none()
+            && self.final_size.is_some_and(|size| {
+                self.window
+                    .as_ref()
+                    .is_none_or(|window| size == window.next_offset())
+            })
     }
 
     /// The first contiguous readable region of the ring buffer, without copying.
@@ -113,7 +118,9 @@ impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
         if self.reset.is_some() {
             &[]
         } else {
-            self.window.front()
+            self.window
+                .as_ref()
+                .map_or(&[], BufferedReceiveWindow::front)
         }
     }
 
@@ -122,7 +129,9 @@ impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
         if self.reset.is_some() {
             amount == 0
         } else {
-            self.window.consume(amount)
+            self.window
+                .as_mut()
+                .map_or(amount == 0, |window| window.consume(amount))
         }
     }
 
@@ -139,7 +148,17 @@ impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
         if output.is_empty() {
             return StreamRead::EmptyOutput;
         }
-        NonZeroUsize::new(self.window.read(output)).map_or(StreamRead::Pending, StreamRead::Data)
+        let window = self
+            .window
+            .as_mut()
+            .expect("an open receive direction retains its storage");
+        NonZeroUsize::new(window.read(output)).map_or(StreamRead::Pending, StreamRead::Data)
+    }
+
+    /// Releases the backing storage after EOF or reset, exactly once.
+    /// Final size and the application's terminal read state remain available.
+    pub fn release_terminal_storage(&mut self) -> bool {
+        (self.reset.is_some() || self.is_finished()) && self.window.take().is_some()
     }
 
     /// Application error from the first accepted reset, distinct from EOF.
@@ -223,8 +242,12 @@ impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
             // not resurrect delivery, fill gaps or charge received bytes.
             return Ok(0);
         }
-        let added = self
-            .window
+        let Some(window) = self.window.as_mut() else {
+            // Terminal storage was released after the application consumed EOF.
+            // Every in-range late fragment is already covered by the final size.
+            return Ok(0);
+        };
+        let added = window
             .insert(offset, data)
             .map_err(StreamReceiveError::Window)?;
         self.highest = self.highest.max(end);

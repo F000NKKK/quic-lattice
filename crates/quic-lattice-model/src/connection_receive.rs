@@ -66,8 +66,8 @@ pub type ConnectionReceive<'a> = BufferedConnectionReceive<(&'a mut [u8], &'a mu
 /// Shares the exact stream-local reassembly model, with a bounded metadata
 /// table and caller-owned receive buffers. Charges the sum of stream end-offset
 /// high watermarks (RFC 9000 §4.1), not the count of distinct buffered bytes.
-/// The driver owns the opening counters, stream retirement and frame policy.
-/// Completed entries remain registered.
+/// The driver owns opening counters and frame policy. With terminal storage
+/// released, final-size metadata remains registered under the same bound.
 pub struct BufferedConnectionReceive<S> {
     streams: HashMap<StreamId, BufferedStreamReceive<S>>,
     capacity: usize,
@@ -155,8 +155,8 @@ impl<S: ReceiveWindowStorage> BufferedConnectionReceive<S> {
     /// The class counter may include later MAX_STREAMS increases. A failed
     /// registration leaves its opening watermark unchanged. Implicit lower
     /// ordinals need no storage until the driver registers them separately.
-    /// Owned storage is returned by drop on refusal and held until the
-    /// receive state is dropped on success.
+    /// Owned storage is returned on refusal and stays with the registered
+    /// direction until terminal release or connection drop.
     pub fn register_peer_storage(
         &mut self,
         id: StreamId,
@@ -200,6 +200,15 @@ impl<S: ReceiveWindowStorage> BufferedConnectionReceive<S> {
             .get_mut(&id)
             .map(|stream| stream.read_into(output))
             .ok_or(ConnectionReceiveError::UnknownStream)
+    }
+
+    /// Returns storage once after EOF or reset without reopening the stream ID
+    /// or reducing cumulative connection usage. Pending bytes are never discarded.
+    /// Returns false for unknown, non-terminal or previously released streams.
+    pub fn release_terminal_storage(&mut self, id: StreamId) -> bool {
+        self.streams
+            .get_mut(&id)
+            .is_some_and(BufferedStreamReceive::release_terminal_storage)
     }
 
     /// Raises the advertised credit for an existing stream.
@@ -356,6 +365,86 @@ mod tests {
         assert_eq!(connection.stream(id(0)).unwrap().front(), b"abc");
         drop(connection);
         assert_eq!(releases.get(), 2);
+    }
+
+    #[test]
+    fn retired_buffers_leave_final_sizes_and_connection_credit_intact() {
+        let (mut a, mut b, mut c, mut marks_a, mut marks_b, mut marks_c) =
+            ([0; 8], [0; 8], [0; 8], [0; 1], [0; 1], [0; 1]);
+        let mut connection = ConnectionReceive::new(n(7), 3);
+        connection
+            .register(id(0), &mut a, &mut marks_a, n(8))
+            .unwrap();
+        connection
+            .register(id(4), &mut b, &mut marks_b, n(8))
+            .unwrap();
+        assert!(!connection.release_terminal_storage(id(8)));
+        assert_eq!(connection.receive(id(0), n(2), b"c", true), Ok(1));
+        assert!(
+            !connection.release_terminal_storage(id(0)),
+            "FIN alone is not EOF"
+        );
+        assert_eq!(connection.receive(id(0), n(0), b"ab", false), Ok(2));
+        let mut output = [0; 4];
+        assert!(
+            !connection.release_terminal_storage(id(0)),
+            "unread bytes are still live"
+        );
+        assert_eq!(
+            connection.read_into(id(0), &mut output),
+            Ok(StreamRead::Data(core::num::NonZeroUsize::new(3).unwrap()))
+        );
+        assert_eq!(&output[..3], b"abc");
+        assert!(connection.release_terminal_storage(id(0)));
+        assert!(!connection.release_terminal_storage(id(0)));
+        assert_eq!(
+            connection.read_into(id(0), &mut output),
+            Ok(StreamRead::Finished)
+        );
+        assert!(connection.consume(id(0), 0));
+        assert!(!connection.consume(id(0), 1));
+        assert_eq!(connection.receive(id(0), n(2), b"c", true), Ok(0));
+        assert_eq!(
+            connection.receive(id(0), n(2), b"", true),
+            Err(ConnectionReceiveError::Stream(
+                StreamReceiveError::FinalSize
+            ))
+        );
+        assert_eq!(
+            connection.reset(id(0), n(3), ApplicationErrorCode::new(9).unwrap()),
+            Ok(())
+        );
+        assert_eq!(
+            connection.read_into(id(0), &mut output),
+            Ok(StreamRead::Finished)
+        );
+        assert_eq!(connection.used(), n(3));
+
+        let reset_code = ApplicationErrorCode::new(23).unwrap();
+        assert_eq!(connection.receive(id(4), n(1), b"x", false), Ok(1));
+        assert_eq!(connection.reset(id(4), n(4), reset_code), Ok(()));
+        assert!(connection.release_terminal_storage(id(4)));
+        assert_eq!(
+            connection.reset(id(4), n(4), ApplicationErrorCode::new(24).unwrap()),
+            Ok(())
+        );
+        assert_eq!(connection.receive(id(4), n(3), b"x", true), Ok(0));
+        assert_eq!(
+            connection.reset(id(4), n(3), reset_code),
+            Err(ConnectionReceiveError::Stream(
+                StreamReceiveError::FinalSize
+            ))
+        );
+        assert_eq!(
+            connection.read_into(id(4), &mut output),
+            Ok(StreamRead::Reset(reset_code))
+        );
+        assert_eq!(connection.stream(id(4)).unwrap().highest_received(), n(4));
+        assert_eq!(connection.used(), n(7));
+        assert_eq!(
+            connection.register(id(0), &mut c, &mut marks_c, n(8)),
+            Err(ConnectionReceiveError::DuplicateStream)
+        );
     }
 
     #[test]
