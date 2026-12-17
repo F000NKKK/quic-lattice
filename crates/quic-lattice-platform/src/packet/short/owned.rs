@@ -590,6 +590,99 @@ mod receive_tests {
     }
 
     #[test]
+    fn retained_receive_can_move_between_calls_without_losing_partial_accounting() {
+        use quic_lattice_model::{
+            BufferedConnectionReceive, Direction, EndpointRole, InitialCredit,
+            PeerReceiveRegistrationError, StreamOpening,
+        };
+
+        let number = |x| VarInt::new(x).unwrap();
+        let local = EndpointRole::Server;
+        let peer = EndpointRole::Client;
+        let offered = InitialCredit {
+            max_data: number(8),
+            bidi_remote: number(4),
+            uni: number(3),
+            streams_bidi: number(1),
+            streams_uni: number(1),
+            ..Default::default()
+        };
+        let mut bidi =
+            StreamOpening::new(peer, Direction::Bidirectional, offered.streams_bidi).unwrap();
+        let mut uni =
+            StreamOpening::new(peer, Direction::Unidirectional, offered.streams_uni).unwrap();
+        let mut receiver = BufferedConnectionReceive::new(offered.max_data, 2);
+        let mut termination = ConnectionTermination::Open;
+        let timeout = Duration::from_secs(1);
+        let payload = b"\x0a\x00\x01x\x04\x02\x07\x02";
+        let mut pending = admitted(payload)
+            .dispatch_termination(&mut termination, Duration::ZERO, timeout)
+            .unwrap()
+            .into_retained_peer_receive()
+            .unwrap();
+        assert_eq!(pending.packet().payload().as_ptr(), payload.as_ptr());
+        assert!(!pending.is_complete());
+
+        let mut data = [0; 8];
+        let mut bitmap = [0; 1];
+        let mut first = Some((&mut data[..], &mut bitmap[..]));
+        assert!(matches!(
+            pending.apply(&mut receiver, local, offered, &mut bidi, &mut uni, |id| {
+                if id == StreamId::new(0).unwrap() {
+                    first.take()
+                } else {
+                    assert_eq!(id, StreamId::new(2).unwrap());
+                    None
+                }
+            }),
+            Err(super::super::ShortPeerReceiveError::Registration(
+                PeerReceiveRegistrationError::Receive(ConnectionReceiveError::Capacity)
+            ))
+        ));
+        assert!(!pending.is_complete());
+        assert_eq!(receiver.used(), number(1));
+        let mut queue = std::collections::VecDeque::from([pending]);
+        let mut pending = queue.pop_front().unwrap();
+
+        let mut other = [0; 8];
+        let mut other_bitmap = [0; 1];
+        let mut second = Some((&mut other[..], &mut other_bitmap[..]));
+        assert_eq!(
+            pending
+                .apply(&mut receiver, local, offered, &mut bidi, &mut uni, |id| {
+                    assert_eq!(id, StreamId::new(2).unwrap());
+                    second.take()
+                })
+                .unwrap(),
+            1
+        );
+        assert!(pending.is_complete());
+        assert_eq!(
+            pending
+                .apply(
+                    &mut receiver,
+                    local,
+                    offered,
+                    &mut bidi,
+                    &mut uni,
+                    |_| unreachable!()
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(receiver.used(), number(3));
+        assert_eq!(pending.into_packet().payload().as_ptr(), payload.as_ptr());
+
+        let closing = admitted(b"\x1d\x00\x00")
+            .dispatch_termination(&mut termination, Duration::ZERO, timeout)
+            .unwrap();
+        assert!(matches!(
+            closing.into_retained_peer_receive(),
+            Err(super::super::ShortDispatch::PeerClosed(_))
+        ));
+    }
+
+    #[test]
     fn read_admission_honors_peer_close_and_stream_reset_without_false_eof() {
         let id = StreamId::new(0).unwrap();
         let limit = VarInt::new(8).unwrap();

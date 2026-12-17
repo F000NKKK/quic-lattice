@@ -77,6 +77,8 @@ Use `ShortDispatch::apply_peer_receive_frames` when the driver owns stream stora
 
 If transient storage pressure is expected, retain `peer_receive_progress()` with the admitted packet. It resumes at the refused frame and reports bytes accepted across attempts once, without reapplying earlier frames.
 
+A driver queue can transfer an admitted packet into `RetainedPeerReceive` with `into_retained_peer_receive`. The queue owns the original datagram lease and its resume position together; no borrowed cursor crosses queue ownership.
+
 A driver can retain receive state without borrowing its own fields: `BufferedConnectionReceive` accepts the existing owned receive-window storage, including a pool lease. Borrowed `ConnectionReceive` still uses the same implementation.
 
 An admitted owned short packet can apply termination before handing any

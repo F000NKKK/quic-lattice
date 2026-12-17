@@ -2049,7 +2049,7 @@ pub(super) async fn pending_initial_roundtrip(
                                 Duration::from_secs(1),
                             )
                             .unwrap();
-                        let mut progress = dispatch.peer_receive_progress();
+                        let mut progress = dispatch.into_retained_peer_receive().unwrap();
                         if receive.stream(id).is_none() {
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
                             // The verified stream is retried in the same dispatch if
@@ -2079,6 +2079,12 @@ pub(super) async fn pending_initial_roundtrip(
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
                             assert_eq!(receive.used(), VarInt::ZERO);
                             drop(occupied);
+                            let mut waiting = std::collections::VecDeque::from([progress]);
+                            assert!(matches!(
+                                storage_pool.try_acquire(),
+                                Err(PoolError::Exhausted)
+                            ));
+                            progress = waiting.pop_front().unwrap();
                         }
                         let new_bytes = progress
                             .apply(
@@ -2124,6 +2130,13 @@ pub(super) async fn pending_initial_roundtrip(
                             storage_pool.try_acquire(),
                             Err(PoolError::Exhausted)
                         ));
+                        assert!(progress.is_complete());
+                        let original = progress.into_packet();
+                        assert_eq!(original.number(), number);
+                        assert_eq!(
+                            original.payload().as_ptr(),
+                            storage_address.wrapping_add(header.payload_offset()),
+                        );
                     }
                     OwnedShortAdmission::Duplicate if duplicate => {}
                     other => panic!("unexpected admission: {other:?}"),

@@ -112,6 +112,19 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
         }
     }
 
+    /// Transfer an application packet and its receive cursor to a driver
+    /// queue. Other dispositions are returned unchanged for close handling.
+    pub fn into_retained_peer_receive(self) -> Result<RetainedPeerReceive<B>, Self> {
+        match self {
+            Self::Application(packet) => Ok(RetainedPeerReceive {
+                remaining: packet.payload().len(),
+                packet,
+                added: 0,
+            }),
+            disposition => Err(disposition),
+        }
+    }
+
     /// Admit a new peer receive direction from the authenticated STREAM or
     /// RESET_STREAM that names it, then apply that frame. Existing directions
     /// bypass admission. Supply this endpoint's advertised initial byte credit
@@ -216,6 +229,55 @@ impl PeerReceiveProgress<'_> {
             self.remaining = remaining;
         }
         Ok(core::mem::take(&mut self.added))
+    }
+}
+
+/// An authenticated packet and its receive cursor, movable between driver
+/// polls without cloning the payload or borrowing the queue itself. This
+/// keeps the original buffer until the driver consumes or drops the packet.
+#[must_use]
+pub struct RetainedPeerReceive<B> {
+    packet: OwnedShortPacket<B>,
+    remaining: usize,
+    added: usize,
+}
+
+impl<B: AsRef<[u8]>> RetainedPeerReceive<B> {
+    /// Borrow the original authenticated packet for the driver's other controls.
+    pub const fn packet(&self) -> &OwnedShortPacket<B> {
+        &self.packet
+    }
+
+    /// No receive frame from this packet is pending.
+    pub const fn is_complete(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// Give the original owner back to the driver, without any further reads.
+    pub fn into_packet(self) -> OwnedShortPacket<B> {
+        self.packet
+    }
+
+    /// Same retry rules as [PeerReceiveProgress::apply], but stores the
+    /// resume position as a length, so the owner can park this value by move.
+    pub fn apply<S: ReceiveWindowStorage>(
+        &mut self,
+        receiver: &mut BufferedConnectionReceive<S>,
+        local: EndpointRole,
+        advertised: InitialCredit,
+        peer_bidi: &mut StreamOpening,
+        peer_uni: &mut StreamOpening,
+        acquire: impl FnMut(StreamId) -> Option<S>,
+    ) -> Result<usize, ShortPeerReceiveError> {
+        let payload = self.packet.payload();
+        let mut progress = PeerReceiveProgress {
+            remaining: &payload[payload.len() - self.remaining..],
+            added: self.added,
+        };
+        let result = progress.apply(receiver, local, advertised, peer_bidi, peer_uni, acquire);
+        self.remaining = progress.remaining.len();
+        self.added = progress.added;
+        result
     }
 }
 
