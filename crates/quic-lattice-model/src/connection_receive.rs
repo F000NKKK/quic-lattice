@@ -13,7 +13,7 @@ pub enum ConnectionReceiveError {
     DuplicateStream,
     /// Stream storage is too small for a receive window and its bitmap.
     InvalidStorage,
-    /// The local metadata bound or its allocation limit was reached.
+    /// The local metadata bound or its storage allocation limit was reached.
     Capacity,
     /// The application has not registered this valid incoming stream.
     UnknownStream,
@@ -28,7 +28,7 @@ impl fmt::Display for ConnectionReceiveError {
         match self {
             Self::DuplicateStream => out.write_str("QUIC receive stream is already registered"),
             Self::InvalidStorage => out.write_str("insufficient QUIC receive stream storage"),
-            Self::Capacity => out.write_str("QUIC receive stream metadata capacity exhausted"),
+            Self::Capacity => out.write_str("QUIC receive stream capacity exhausted"),
             Self::UnknownStream => out.write_str("QUIC receive stream is not registered"),
             Self::FlowControl => out.write_str("QUIC frame exceeds advertised connection credit"),
             Self::Stream(error) => fmt::Display::fmt(error, out),
@@ -138,12 +138,26 @@ impl<S: ReceiveWindowStorage> BufferedConnectionReceive<S> {
         storage: S,
         limit: VarInt,
     ) -> Result<(), ConnectionReceiveError> {
+        self.reserve_registration(id)?;
+        self.insert_reserved(id, storage, limit)
+    }
+
+    fn reserve_registration(&mut self, id: StreamId) -> Result<(), ConnectionReceiveError> {
         if self.streams.contains_key(&id) {
             return Err(ConnectionReceiveError::DuplicateStream);
         }
         if self.streams.len() == self.capacity || self.streams.try_reserve(1).is_err() {
             return Err(ConnectionReceiveError::Capacity);
         }
+        Ok(())
+    }
+
+    fn insert_reserved(
+        &mut self,
+        id: StreamId,
+        storage: S,
+        limit: VarInt,
+    ) -> Result<(), ConnectionReceiveError> {
         let stream = BufferedStreamReceive::with_storage(storage, limit)
             .ok_or(ConnectionReceiveError::InvalidStorage)?;
         self.streams.insert(id, stream);
@@ -165,6 +179,22 @@ impl<S: ReceiveWindowStorage> BufferedConnectionReceive<S> {
         advertised: InitialCredit,
         opening: &mut StreamOpening,
     ) -> Result<(), PeerReceiveRegistrationError> {
+        self.register_peer_storage_with(id, local, advertised, opening, || Some(storage))
+    }
+
+    /// The lazy form of [Self::register_peer_storage] for a frame authenticated
+    /// by the driver. Acquire storage only after stream-class and metadata admission.
+    /// Returning `None` reports local capacity pressure without advancing the
+    /// opening counter or installing a stream. The caller can retry an
+    /// authenticated frame if it retains that frame and its receive authority.
+    pub fn register_peer_storage_with(
+        &mut self,
+        id: StreamId,
+        local: EndpointRole,
+        advertised: InitialCredit,
+        opening: &mut StreamOpening,
+        acquire: impl FnOnce() -> Option<S>,
+    ) -> Result<(), PeerReceiveRegistrationError> {
         if id.initiator() == local {
             return Err(PeerReceiveRegistrationError::Opening(
                 StreamOpeningError::WrongClass,
@@ -178,7 +208,12 @@ impl<S: ReceiveWindowStorage> BufferedConnectionReceive<S> {
         let limit = advertised
             .send_limit(id, local)
             .expect("peer-initiated streams can send");
-        self.register_storage(id, storage, limit)
+        self.reserve_registration(id)
+            .map_err(PeerReceiveRegistrationError::Receive)?;
+        let storage = acquire().ok_or(PeerReceiveRegistrationError::Receive(
+            ConnectionReceiveError::Capacity,
+        ))?;
+        self.insert_reserved(id, storage, limit)
             .map_err(PeerReceiveRegistrationError::Receive)?;
         opening.record_observation(count);
         Ok(())
@@ -445,6 +480,75 @@ mod tests {
             connection.register(id(0), &mut c, &mut marks_c, n(8)),
             Err(ConnectionReceiveError::DuplicateStream)
         );
+    }
+
+    #[test]
+    fn lazy_peer_registration_never_acquires_storage_for_refused_streams() {
+        use crate::Direction;
+        let mut connection = ConnectionReceive::new(n(9), 1);
+        let offered = InitialCredit {
+            bidi_remote: n(8),
+            streams_bidi: n(2),
+            ..Default::default()
+        };
+        let mut opening =
+            StreamOpening::new(EndpointRole::Client, Direction::Bidirectional, n(2)).unwrap();
+        let mut bytes = [0; 8];
+        let mut marks = [0; 1];
+        for (invalid, failure) in [
+            (id(1), StreamOpeningError::WrongClass),
+            (id(2), StreamOpeningError::WrongClass),
+            (id(8), StreamOpeningError::StreamLimit),
+        ] {
+            assert_eq!(
+                connection.register_peer_storage_with(
+                    invalid,
+                    EndpointRole::Server,
+                    offered,
+                    &mut opening,
+                    || panic!("invalid stream acquired storage")
+                ),
+                Err(PeerReceiveRegistrationError::Opening(failure))
+            );
+        }
+        assert_eq!(
+            connection.register_peer_storage_with(
+                id(4),
+                EndpointRole::Server,
+                offered,
+                &mut opening,
+                || None
+            ),
+            Err(PeerReceiveRegistrationError::Receive(
+                ConnectionReceiveError::Capacity
+            ))
+        );
+        assert_eq!(opening.opened_count(), VarInt::ZERO);
+        assert!(connection.stream(id(4)).is_none());
+        assert_eq!(connection.used(), VarInt::ZERO);
+        connection
+            .register_peer_storage_with(id(4), EndpointRole::Server, offered, &mut opening, || {
+                Some((&mut bytes[..], &mut marks[..]))
+            })
+            .unwrap();
+        assert_eq!(opening.opened_count(), n(2));
+        for (refused, failure) in [
+            (id(4), ConnectionReceiveError::DuplicateStream),
+            (id(0), ConnectionReceiveError::Capacity),
+        ] {
+            assert_eq!(
+                connection.register_peer_storage_with(
+                    refused,
+                    EndpointRole::Server,
+                    offered,
+                    &mut opening,
+                    || panic!("duplicate or full metadata acquired storage")
+                ),
+                Err(PeerReceiveRegistrationError::Receive(failure))
+            );
+        }
+        assert_eq!(connection.receive(id(4), n(0), b"dns", true), Ok(3));
+        assert_eq!(connection.stream(id(4)).unwrap().front(), b"dns");
     }
 
     #[test]

@@ -2045,16 +2045,38 @@ pub(super) async fn pending_initial_roundtrip(
                             .unwrap();
                         if receive.stream(id).is_none() {
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
-                            let lease = stream_pool.try_acquire().unwrap();
-                            assert_eq!(lease.as_ref().as_ptr(), stream_address);
-                            let storage = ContiguousReceiveStorage::new(lease, 8).unwrap();
-                            receive
-                                .register_peer_storage(
+                            // The verified stream is retried in the same dispatch if
+                            // local storage is momentarily held by another owner.
+                            let occupied = stream_pool.try_acquire().unwrap();
+                            assert!(matches!(
+                                receive.register_peer_storage_with(
                                     id,
-                                    storage,
                                     quic_lattice_model::EndpointRole::Server,
                                     advertised,
                                     &mut openings,
+                                    || stream_pool.try_acquire().ok().and_then(|lease| {
+                                        ContiguousReceiveStorage::new(lease, 8)
+                                    }),
+                                ),
+                                Err(quic_lattice_model::PeerReceiveRegistrationError::Receive(
+                                    quic_lattice_model::ConnectionReceiveError::Capacity
+                                ))
+                            ));
+                            assert!(receive.stream(id).is_none());
+                            assert_eq!(openings.opened_count(), VarInt::ZERO);
+                            assert_eq!(receive.used(), VarInt::ZERO);
+                            drop(occupied);
+                            receive
+                                .register_peer_storage_with(
+                                    id,
+                                    quic_lattice_model::EndpointRole::Server,
+                                    advertised,
+                                    &mut openings,
+                                    || {
+                                        let lease = stream_pool.try_acquire().unwrap();
+                                        assert_eq!(lease.as_ref().as_ptr(), stream_address);
+                                        ContiguousReceiveStorage::new(lease, 8)
+                                    },
                                 )
                                 .unwrap();
                         }
