@@ -917,6 +917,7 @@ async fn relay_flight_ack(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PendingRouteCase {
     Complete,
+    ExpiredPromotion,
     Probe,
     FrameRefusal,
     OutputBudget,
@@ -1211,7 +1212,10 @@ pub(super) async fn pending_initial_roundtrip(
         storage_pool.try_acquire(),
         Err(PoolError::Exhausted)
     ));
-    if matches!(case, PendingRouteCase::Complete | PendingRouteCase::Probe) {
+    if matches!(
+        case,
+        PendingRouteCase::Complete | PendingRouteCase::ExpiredPromotion | PendingRouteCase::Probe
+    ) {
         let mut live = LocalConnectionIds::new(1).unwrap();
         assert_eq!(
             routes.promote_issued_initial_tls(
@@ -1789,6 +1793,63 @@ pub(super) async fn pending_initial_roundtrip(
                 |generation| Some(*generation),
             )
             .unwrap();
+        if case == PendingRouteCase::ExpiredPromotion {
+            assert_eq!(
+                routes.promote_issued_initial_tls(
+                    expires,
+                    &mut issued,
+                    &mut live,
+                    issued_id,
+                    |_, _| panic!("the expired route must not reach owner selection"),
+                ),
+                Err(PromoteInitialRouteError::Original(
+                    TakeInitialRouteError::Expired
+                ))
+            );
+            assert_eq!(routes.next_deadline(), Some(expires));
+            assert!(issued.lookup(&issued_id).is_some());
+            assert!(issued.lookup(&secondary_id).is_some());
+            assert!(live.lookup(&issued_id).is_none());
+            assert!(matches!(
+                storage_pool.try_acquire(),
+                Err(PoolError::Exhausted)
+            ));
+            assert_eq!(
+                routes.evict_expired_issued(expires, &mut issued, same_generation),
+                (1, 2)
+            );
+            assert_eq!(
+                routes.evict_expired_issued(expires, &mut issued, same_generation),
+                (0, 0)
+            );
+            assert_eq!(routes.next_deadline(), None);
+            assert!(issued.lookup(&issued_id).is_none());
+            assert!(issued.lookup(&secondary_id).is_none());
+            assert_eq!(
+                storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+                storage_address
+            );
+            assert!(
+                slots
+                    .try_open(&mut admission_probe, false, provider, |_| Some(()))
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                routes.promote_issued_initial_tls(
+                    expires,
+                    &mut issued,
+                    &mut live,
+                    issued_id,
+                    same_generation
+                ),
+                Err(PromoteInitialRouteError::Original(
+                    TakeInitialRouteError::Missing
+                ))
+            );
+            assert!(live.lookup(&issued_id).is_none());
+            return;
+        }
         let mut unavailable = LocalConnectionIds::new(0).unwrap();
         assert_eq!(
             routes.promote_issued_initial_tls(
