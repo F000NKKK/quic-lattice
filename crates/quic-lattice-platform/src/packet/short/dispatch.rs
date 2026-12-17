@@ -3,7 +3,8 @@
 use core::{fmt, ops::Range, time::Duration};
 
 use quic_lattice_model::{
-    ConnectionReceive, ConnectionReceiveError, ConnectionTermination, PathChallenges, PathProof,
+    BufferedConnectionReceive, ConnectionReceiveError, ConnectionTermination, PathChallenges,
+    PathProof, ReceiveWindowStorage,
 };
 use quic_lattice_wire::{
     CloseKind, ConnectionCloseRef, FrameError, FrameRef, PathProbe, StreamControl,
@@ -56,9 +57,9 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
     /// for the driver. If a receive limit or stream state rejects a frame,
     /// earlier frames are not rolled back; the driver must handle the error
     /// before publishing any reads for this datagram.
-    pub fn apply_receive_frames(
+    pub fn apply_receive_frames<S: ReceiveWindowStorage>(
         &self,
-        receiver: &mut ConnectionReceive<'_>,
+        receiver: &mut BufferedConnectionReceive<S>,
     ) -> Result<usize, ShortStreamReceiveError> {
         let Self::Application(packet) = self else {
             return Ok(0);

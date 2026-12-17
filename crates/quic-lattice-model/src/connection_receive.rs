@@ -2,8 +2,8 @@ use core::fmt;
 use std::collections::HashMap;
 
 use crate::{
-    ApplicationErrorCode, EndpointRole, InitialCredit, StreamId, StreamOpening, StreamOpeningError,
-    StreamRead, StreamReceive, StreamReceiveError, VarInt,
+    ApplicationErrorCode, BufferedStreamReceive, EndpointRole, InitialCredit, ReceiveWindowStorage,
+    StreamId, StreamOpening, StreamOpeningError, StreamRead, StreamReceiveError, VarInt,
 };
 
 /// Failure registering a receive direction or admitting its STREAM data.
@@ -58,6 +58,9 @@ impl fmt::Display for PeerReceiveRegistrationError {
 
 impl std::error::Error for PeerReceiveRegistrationError {}
 
+/// Connection receive state using borrowed data and presence slices.
+pub type ConnectionReceive<'a> = BufferedConnectionReceive<(&'a mut [u8], &'a mut [u8])>;
+
 /// Connection-level MAX_DATA accounting for registered STREAM receive directions.
 ///
 /// Shares the exact stream-local reassembly model, with a bounded metadata
@@ -65,14 +68,42 @@ impl std::error::Error for PeerReceiveRegistrationError {}
 /// high watermarks (RFC 9000 §4.1), not the count of distinct buffered bytes.
 /// The driver owns the opening counters, stream retirement and frame policy.
 /// Completed entries remain registered.
-pub struct ConnectionReceive<'a> {
-    streams: HashMap<StreamId, StreamReceive<'a>>,
+pub struct BufferedConnectionReceive<S> {
+    streams: HashMap<StreamId, BufferedStreamReceive<S>>,
     capacity: usize,
     limit: VarInt,
     used: VarInt,
 }
 
 impl<'a> ConnectionReceive<'a> {
+    /// Registers one validated incoming stream ID using borrowed storage.
+    /// The caller checks negotiated stream class, initiator and ordinal.
+    pub fn register(
+        &mut self,
+        id: StreamId,
+        bytes: &'a mut [u8],
+        occupancy: &'a mut [u8],
+        limit: VarInt,
+    ) -> Result<(), ConnectionReceiveError> {
+        self.register_storage(id, (bytes, occupancy), limit)
+    }
+
+    /// Admit a verified peer opening using borrowed storage and the locally
+    /// advertised receive credit. See [Self::register_peer_storage].
+    pub fn register_peer(
+        &mut self,
+        id: StreamId,
+        bytes: &'a mut [u8],
+        occupancy: &'a mut [u8],
+        local: EndpointRole,
+        advertised: InitialCredit,
+        opening: &mut StreamOpening,
+    ) -> Result<(), PeerReceiveRegistrationError> {
+        self.register_peer_storage(id, (bytes, occupancy), local, advertised, opening)
+    }
+}
+
+impl<S: ReceiveWindowStorage> BufferedConnectionReceive<S> {
     /// Starts with the advertised connection limit and a separate metadata cap.
     pub fn new(limit: VarInt, capacity: usize) -> Self {
         Self {
@@ -98,13 +129,13 @@ impl<'a> ConnectionReceive<'a> {
         self.used
     }
 
-    /// Registers one validated incoming stream ID and its caller-provided storage.
+    /// Registers one validated incoming stream ID with caller-provided storage.
+    /// Consumes the storage, returning an owned lease by drop on refusal.
     /// The caller checks negotiated stream class, initiator and ordinal.
-    pub fn register(
+    pub fn register_storage(
         &mut self,
         id: StreamId,
-        bytes: &'a mut [u8],
-        occupancy: &'a mut [u8],
+        storage: S,
         limit: VarInt,
     ) -> Result<(), ConnectionReceiveError> {
         if self.streams.contains_key(&id) {
@@ -113,7 +144,7 @@ impl<'a> ConnectionReceive<'a> {
         if self.streams.len() == self.capacity || self.streams.try_reserve(1).is_err() {
             return Err(ConnectionReceiveError::Capacity);
         }
-        let stream = StreamReceive::new(bytes, occupancy, limit)
+        let stream = BufferedStreamReceive::with_storage(storage, limit)
             .ok_or(ConnectionReceiveError::InvalidStorage)?;
         self.streams.insert(id, stream);
         Ok(())
@@ -124,11 +155,12 @@ impl<'a> ConnectionReceive<'a> {
     /// The class counter may include later MAX_STREAMS increases. A failed
     /// registration leaves its opening watermark unchanged. Implicit lower
     /// ordinals need no storage until the driver registers them separately.
-    pub fn register_peer(
+    /// Owned storage is returned by drop on refusal and held until the
+    /// receive state is dropped on success.
+    pub fn register_peer_storage(
         &mut self,
         id: StreamId,
-        bytes: &'a mut [u8],
-        occupancy: &'a mut [u8],
+        storage: S,
         local: EndpointRole,
         advertised: InitialCredit,
         opening: &mut StreamOpening,
@@ -146,14 +178,14 @@ impl<'a> ConnectionReceive<'a> {
         let limit = advertised
             .send_limit(id, local)
             .expect("peer-initiated streams can send");
-        self.register(id, bytes, occupancy, limit)
+        self.register_storage(id, storage, limit)
             .map_err(PeerReceiveRegistrationError::Receive)?;
         opening.record_observation(count);
         Ok(())
     }
 
     /// Reads the stream's state and borrows available output without copying.
-    pub fn stream(&self, id: StreamId) -> Option<&StreamReceive<'a>> {
+    pub fn stream(&self, id: StreamId) -> Option<&BufferedStreamReceive<S>> {
         self.streams.get(&id)
     }
 
@@ -251,6 +283,79 @@ mod tests {
     }
     fn id(value: u64) -> StreamId {
         StreamId::new(value).unwrap()
+    }
+
+    #[test]
+    fn owned_stream_storage_drops_on_refusal_and_returns_with_connection() {
+        use crate::{ContiguousReceiveStorage, Direction};
+        use core::cell::Cell;
+
+        struct Tracked<'a> {
+            bytes: [u8; 9],
+            releases: &'a Cell<usize>,
+        }
+        impl AsRef<[u8]> for Tracked<'_> {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        impl AsMut<[u8]> for Tracked<'_> {
+            fn as_mut(&mut self) -> &mut [u8] {
+                &mut self.bytes
+            }
+        }
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.releases.set(self.releases.get() + 1);
+            }
+        }
+
+        let releases = Cell::new(0);
+        let acquire = || {
+            ContiguousReceiveStorage::new(
+                Tracked {
+                    bytes: [0xff; 9],
+                    releases: &releases,
+                },
+                8,
+            )
+            .unwrap()
+        };
+        let mut connection = BufferedConnectionReceive::new(n(9), 1);
+        let offered = InitialCredit {
+            bidi_remote: n(8),
+            streams_bidi: n(2),
+            ..Default::default()
+        };
+        let mut opening =
+            StreamOpening::new(EndpointRole::Client, Direction::Bidirectional, n(2)).unwrap();
+        connection
+            .register_peer_storage(
+                id(0),
+                acquire(),
+                EndpointRole::Server,
+                offered,
+                &mut opening,
+            )
+            .unwrap();
+        assert_eq!(
+            connection.register_peer_storage(
+                id(4),
+                acquire(),
+                EndpointRole::Server,
+                offered,
+                &mut opening
+            ),
+            Err(PeerReceiveRegistrationError::Receive(
+                ConnectionReceiveError::Capacity
+            ))
+        );
+        assert_eq!(opening.opened_count(), n(1));
+        assert_eq!(releases.get(), 1);
+        assert_eq!(connection.receive(id(0), n(0), b"abc", true), Ok(3));
+        assert_eq!(connection.stream(id(0)).unwrap().front(), b"abc");
+        drop(connection);
+        assert_eq!(releases.get(), 2);
     }
 
     #[test]

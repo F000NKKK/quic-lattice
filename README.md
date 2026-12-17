@@ -73,6 +73,8 @@ Drivers can use `read_into` on a registered receive direction to distinguish dat
 
 After verifying a peer opening frame, the driver can register a receive direction with `register_peer`. It validates the class and cumulative stream count, uses locally advertised byte credit, and advances the opening watermark only once storage is installed.
 
+A driver can retain receive state without borrowing its own fields: `BufferedConnectionReceive` accepts the existing owned receive-window storage, including a pool lease. Borrowed `ConnectionReceive` still uses the same implementation.
+
 An admitted owned short packet can apply termination before handing any
 frames to the application. A close retains the original owner for its
 reason; ordinary packets received during closing or draining cannot reach

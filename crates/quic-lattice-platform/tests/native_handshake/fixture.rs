@@ -1945,8 +1945,8 @@ pub(super) async fn pending_initial_roundtrip(
             use quic_lattice_platform::routing::{
                 ShortReceiveContext, receive_routed_v1_short_owned_mut,
             };
-            let mut receive_window = [0; 8];
-            let mut receive_bitmap = [0; 1];
+            let stream_pool = SlabPool::new(Layout::from_size_align(64, 64).unwrap(), 1).unwrap();
+            let stream_address = stream_pool.try_acquire().unwrap().as_ref().as_ptr();
             let authenticated_parameters = tls.quic_transport_parameters().unwrap();
             assert_eq!(authenticated_parameters, server_params);
             let advertised =
@@ -1958,8 +1958,8 @@ pub(super) async fn pending_initial_roundtrip(
             )
             .unwrap();
             let id = quic_lattice_model::StreamId::new(0).unwrap();
-            let mut receive = quic_lattice_model::ConnectionReceive::new(advertised.max_data, 1);
-            let mut receive_storage = Some((&mut receive_window[..], &mut receive_bitmap[..]));
+            let mut receive =
+                quic_lattice_model::BufferedConnectionReceive::new(advertised.max_data, 1);
             let mut termination = quic_lattice_model::ConnectionTermination::Open;
             let header =
                 ShortHeader::new(&issued_id, PacketNumberWidth::Two, false, false).unwrap();
@@ -2043,19 +2043,25 @@ pub(super) async fn pending_initial_roundtrip(
                                 Duration::from_secs(1),
                             )
                             .unwrap();
-                        if let Some((bytes, bitmap)) = receive_storage.take() {
+                        if receive.stream(id).is_none() {
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
+                            let lease = stream_pool.try_acquire().unwrap();
+                            assert_eq!(lease.as_ref().as_ptr(), stream_address);
+                            let storage = ContiguousReceiveStorage::new(lease, 8).unwrap();
                             receive
-                                .register_peer(
+                                .register_peer_storage(
                                     id,
-                                    bytes,
-                                    bitmap,
+                                    storage,
                                     quic_lattice_model::EndpointRole::Server,
                                     advertised,
                                     &mut openings,
                                 )
                                 .unwrap();
                         }
+                        assert!(matches!(
+                            stream_pool.try_acquire(),
+                            Err(PoolError::Exhausted)
+                        ));
                         assert_eq!(openings.opened_count(), VarInt::new(1).unwrap());
                         let new_bytes = dispatch.apply_receive_frames(&mut receive).unwrap();
                         assert_eq!(new_bytes, index + 1);
@@ -2105,6 +2111,15 @@ pub(super) async fn pending_initial_roundtrip(
                 Ok(quic_lattice_model::StreamRead::Finished)
             );
             assert_eq!(receive.used(), VarInt::new(3).unwrap());
+            assert!(matches!(
+                stream_pool.try_acquire(),
+                Err(PoolError::Exhausted)
+            ));
+            drop(receive);
+            assert_eq!(
+                stream_pool.try_acquire().unwrap().as_ref().as_ptr(),
+                stream_address
+            );
             return;
         }
         let mut unavailable = LocalConnectionIds::new(0).unwrap();

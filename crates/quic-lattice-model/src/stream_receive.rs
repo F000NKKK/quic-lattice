@@ -1,6 +1,8 @@
 use core::{fmt, num::NonZeroUsize};
 
-use crate::{ApplicationErrorCode, ReceiveWindow, ReceiveWindowError, VarInt};
+use crate::{
+    ApplicationErrorCode, BufferedReceiveWindow, ReceiveWindowError, ReceiveWindowStorage, VarInt,
+};
 
 /// Failure admitting a QUIC STREAM range into one receive direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,13 +47,16 @@ pub enum StreamRead {
     Reset(ApplicationErrorCode),
 }
 
+/// Receive state backed by borrowed data and presence slices.
+pub type StreamReceive<'a> = BufferedStreamReceive<(&'a mut [u8], &'a mut [u8])>;
+
 /// Receive-side data, FIN and RESET_STREAM accounting for one QUIC stream direction.
 ///
 /// Applies the per-stream limits from RFC 9000 §§4.1 and 4.5.
 /// The caller still handles connection credit, stream roles and limits,
 /// and windows advertised to the peer. Feed only admitted frames. The backing buffer and bitmap are provided by the caller.
-pub struct StreamReceive<'a> {
-    window: ReceiveWindow<'a>,
+pub struct BufferedStreamReceive<S> {
+    window: BufferedReceiveWindow<S>,
     limit: VarInt,
     highest: VarInt,
     final_size: Option<VarInt>,
@@ -61,8 +66,15 @@ pub struct StreamReceive<'a> {
 impl<'a> StreamReceive<'a> {
     /// Starts a stream at offset zero, with the supplied advertised byte limit.
     pub fn new(bytes: &'a mut [u8], occupancy: &'a mut [u8], limit: VarInt) -> Option<Self> {
+        Self::with_storage((bytes, occupancy), limit)
+    }
+}
+
+impl<S: ReceiveWindowStorage> BufferedStreamReceive<S> {
+    /// Starts a stream using the supplied borrowed or owned receive storage.
+    pub fn with_storage(storage: S, limit: VarInt) -> Option<Self> {
         Some(Self {
-            window: ReceiveWindow::new(bytes, occupancy)?,
+            window: BufferedReceiveWindow::with_storage(storage)?,
             limit,
             highest: VarInt::ZERO,
             final_size: None,

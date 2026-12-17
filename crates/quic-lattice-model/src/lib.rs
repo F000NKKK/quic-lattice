@@ -9,7 +9,8 @@ mod connection_idle;
 pub use connection_idle::ConnectionIdle;
 mod connection_receive;
 pub use connection_receive::{
-    ConnectionReceive, ConnectionReceiveError, PeerReceiveRegistrationError,
+    BufferedConnectionReceive, ConnectionReceive, ConnectionReceiveError,
+    PeerReceiveRegistrationError,
 };
 mod connection_send;
 pub use connection_send::{ConnectionSend, ConnectionSendError, SendReservation};
@@ -23,7 +24,7 @@ mod stream_opening;
 pub use ack_history::{AckAdmission, AckHistory, AckRange};
 pub use stream_opening::{StreamOpening, StreamOpeningError};
 mod stream_receive;
-pub use stream_receive::{StreamRead, StreamReceive, StreamReceiveError};
+pub use stream_receive::{BufferedStreamReceive, StreamRead, StreamReceive, StreamReceiveError};
 mod receive_window;
 pub use receive_window::{
     BufferedReceiveWindow, ContiguousReceiveStorage, ReceiveWindow, ReceiveWindowError,
