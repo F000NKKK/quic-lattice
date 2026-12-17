@@ -95,7 +95,21 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
         &self,
         receiver: &mut BufferedConnectionReceive<S>,
     ) -> Result<usize, ShortStreamReceiveError> {
-        self.apply_receive_frames_with(receiver, |_, _| Ok(()))
+        self.peer_receive_progress()
+            .apply_with(receiver, |_, _| Ok(()))
+    }
+
+    /// Keep a receive cursor for this admitted packet while waiting for local
+    /// storage, rather than replaying a successfully processed frame prefix.
+    pub fn peer_receive_progress(&self) -> PeerReceiveProgress<'_> {
+        let remaining = match self {
+            Self::Application(packet) => packet.payload(),
+            _ => &[],
+        };
+        PeerReceiveProgress {
+            remaining,
+            added: 0,
+        }
     }
 
     /// Admit a new peer receive direction from the authenticated STREAM or
@@ -116,9 +130,40 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
         advertised: InitialCredit,
         peer_bidi: &mut StreamOpening,
         peer_uni: &mut StreamOpening,
+        acquire: impl FnMut(StreamId) -> Option<S>,
+    ) -> Result<usize, ShortPeerReceiveError> {
+        self.peer_receive_progress()
+            .apply(receiver, local, advertised, peer_bidi, peer_uni, acquire)
+    }
+}
+
+/// A receive-only cursor borrowing its authenticated packet. No cloned payload
+/// or repeated packet admission is needed while awaiting local storage.
+#[must_use]
+pub struct PeerReceiveProgress<'a> {
+    remaining: &'a [u8],
+    added: usize,
+}
+
+impl PeerReceiveProgress<'_> {
+    /// Apply frames to the same connection receive state and opening counters
+    /// on every attempt. On local capacity refusal, the refused frame is
+    /// still pending and any successful prefix is not applied again.
+    ///
+    /// Reports all newly buffered bytes across attempts once the packet is
+    /// processed, not bytes readable after a reset. Later calls return zero.
+    /// The caller must handle non-retryable frame or protocol errors before
+    /// publishing reads. Terminal dispositions are empty.
+    pub fn apply<S: ReceiveWindowStorage>(
+        &mut self,
+        receiver: &mut BufferedConnectionReceive<S>,
+        local: EndpointRole,
+        advertised: InitialCredit,
+        peer_bidi: &mut StreamOpening,
+        peer_uni: &mut StreamOpening,
         mut acquire: impl FnMut(StreamId) -> Option<S>,
     ) -> Result<usize, ShortPeerReceiveError> {
-        self.apply_receive_frames_with(receiver, |receiver, id| {
+        self.apply_with(receiver, |receiver, id| {
             if receiver.stream(id).is_some() {
                 return Ok(());
             }
@@ -132,8 +177,8 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
         })
     }
 
-    fn apply_receive_frames_with<S, E>(
-        &self,
+    fn apply_with<S, E>(
+        &mut self,
         receiver: &mut BufferedConnectionReceive<S>,
         mut prepare: impl FnMut(&mut BufferedConnectionReceive<S>, StreamId) -> Result<(), E>,
     ) -> Result<usize, E>
@@ -141,14 +186,9 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
         S: ReceiveWindowStorage,
         E: From<ShortStreamReceiveError>,
     {
-        let Self::Application(packet) = self else {
-            return Ok(0);
-        };
-        let mut rest = packet.payload();
-        let mut added = 0;
-        while !rest.is_empty() {
+        while !self.remaining.is_empty() {
             let (frame, remaining) =
-                FrameRef::parse(rest).map_err(ShortStreamReceiveError::Frame)?;
+                FrameRef::parse(self.remaining).map_err(ShortStreamReceiveError::Frame)?;
             match frame {
                 FrameRef::Stream {
                     id,
@@ -157,7 +197,7 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
                     fin,
                 } => {
                     prepare(receiver, id)?;
-                    added += receiver
+                    self.added += receiver
                         .receive(id, offset, data, fin)
                         .map_err(ShortStreamReceiveError::Receive)?;
                 }
@@ -173,9 +213,9 @@ impl<B: AsRef<[u8]>> ShortDispatch<B> {
                 }
                 _ => {}
             }
-            rest = remaining;
+            self.remaining = remaining;
         }
-        Ok(added)
+        Ok(core::mem::take(&mut self.added))
     }
 }
 
@@ -298,5 +338,69 @@ impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
             }
         }
         Ok(ShortDispatch::Application(self))
+    }
+}
+
+#[cfg(test)]
+mod receive_progress_tests {
+    use super::*;
+    use quic_lattice_model::{ConnectionReceive, VarInt};
+
+    #[test]
+    fn transient_refusal_resumes_on_the_same_frame_without_revisiting_prefix() {
+        let n = |value| VarInt::new(value).unwrap();
+        let first = StreamId::new(0).unwrap();
+        let second = StreamId::new(4).unwrap();
+        let mut a = [0; 8];
+        let mut a_marks = [0; 1];
+        let mut b = [0; 8];
+        let mut b_marks = [0; 1];
+        let mut receiver = ConnectionReceive::new(n(16), 2);
+        receiver
+            .register(first, &mut a, &mut a_marks, n(8))
+            .unwrap();
+        receiver
+            .register(second, &mut b, &mut b_marks, n(8))
+            .unwrap();
+        let mut cursor = PeerReceiveProgress {
+            remaining: b"\x0a\x00\x01x\x01\x0a\x04\x01y",
+            added: 0,
+        };
+        let mut visited = vec![];
+        assert!(matches!(
+            cursor.apply_with(&mut receiver, |_, id| {
+                visited.push(id);
+                if id == second {
+                    Err(ShortStreamReceiveError::Receive(
+                        ConnectionReceiveError::Capacity,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(ShortStreamReceiveError::Receive(
+                ConnectionReceiveError::Capacity
+            ))
+        ));
+        assert_eq!(receiver.used(), n(1));
+        assert_eq!(
+            cursor
+                .apply_with(&mut receiver, |_, id| {
+                    visited.push(id);
+                    Ok::<_, ShortStreamReceiveError>(())
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(visited, [first, second, second]);
+        assert_eq!(receiver.used(), n(2));
+        assert_eq!(receiver.stream(first).unwrap().front(), b"x");
+        assert_eq!(receiver.stream(second).unwrap().front(), b"y");
+        assert_eq!(
+            cursor
+                .apply_with::<_, ShortStreamReceiveError>(&mut receiver, |_, _| unreachable!())
+                .unwrap(),
+            0
+        );
     }
 }

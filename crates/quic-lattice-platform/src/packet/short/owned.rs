@@ -504,13 +504,14 @@ mod receive_tests {
         let first = admitted(b"\x0a\x00\x01x\x04\x02\x07\x02")
             .dispatch_termination(&mut termination, Duration::ZERO, timeout)
             .unwrap();
+        let mut progress = first.peer_receive_progress();
         let mut bd = [0; 4];
         let mut bm = [0; 1];
         let mut ld = [0; 3];
         let mut lm = [0; 1];
         let mut first_storage = Some((&mut bd[..], &mut bm[..]));
         assert!(matches!(
-            first.apply_peer_receive_frames(
+            progress.apply(
                 &mut receiver,
                 local,
                 offered,
@@ -535,8 +536,8 @@ mod receive_tests {
         assert!(receiver.stream(uni).is_none());
         let mut second_storage = Some((&mut ld[..], &mut lm[..]));
         assert_eq!(
-            first
-                .apply_peer_receive_frames(
+            progress
+                .apply(
                     &mut receiver,
                     local,
                     offered,
@@ -548,13 +549,26 @@ mod receive_tests {
                     }
                 )
                 .unwrap(),
-            0
+            1
         );
         assert_eq!(receiver.stream(bidi).unwrap().front(), b"x");
         assert_eq!(receiver.stream(uni).unwrap().reset_code().unwrap().get(), 7);
         assert_eq!(uni_open.opened_count(), number(1));
         assert_eq!(receiver.used(), number(3));
 
+        assert_eq!(
+            progress
+                .apply(
+                    &mut receiver,
+                    local,
+                    offered,
+                    &mut bidi_open,
+                    &mut uni_open,
+                    |_| { panic!("completed cursor must not walk its payload again") }
+                )
+                .unwrap(),
+            0
+        );
         let closed = admitted(b"\x0a\x04\x01y\x1d\x00\x00")
             .dispatch_termination(&mut termination, Duration::ZERO, timeout)
             .unwrap();

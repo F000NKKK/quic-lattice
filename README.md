@@ -75,6 +75,8 @@ After verifying a peer opening frame, the driver can register a receive directio
 
 Use `ShortDispatch::apply_peer_receive_frames` when the driver owns stream storage: it admits the ID from the authenticated STREAM or RESET_STREAM, then applies the frame. A temporarily occupied pool can be retried on the retained disposition without admitting the UDP packet again.
 
+If transient storage pressure is expected, retain `peer_receive_progress()` with the admitted packet. It resumes at the refused frame and reports bytes accepted across attempts once, without reapplying earlier frames.
+
 A driver can retain receive state without borrowing its own fields: `BufferedConnectionReceive` accepts the existing owned receive-window storage, including a pool lease. Borrowed `ConnectionReceive` still uses the same implementation.
 
 An admitted owned short packet can apply termination before handing any

@@ -2049,13 +2049,14 @@ pub(super) async fn pending_initial_roundtrip(
                                 Duration::from_secs(1),
                             )
                             .unwrap();
+                        let mut progress = dispatch.peer_receive_progress();
                         if receive.stream(id).is_none() {
                             assert_eq!(openings.opened_count(), VarInt::ZERO);
                             // The verified stream is retried in the same dispatch if
                             // local storage is momentarily held by another owner.
                             let occupied = stream_pool.try_acquire().unwrap();
                             assert!(matches!(
-                                dispatch.apply_peer_receive_frames(
+                                progress.apply(
                                     &mut receive,
                                     quic_lattice_model::EndpointRole::Server,
                                     advertised,
@@ -2079,8 +2080,8 @@ pub(super) async fn pending_initial_roundtrip(
                             assert_eq!(receive.used(), VarInt::ZERO);
                             drop(occupied);
                         }
-                        let new_bytes = dispatch
-                            .apply_peer_receive_frames(
+                        let new_bytes = progress
+                            .apply(
                                 &mut receive,
                                 quic_lattice_model::EndpointRole::Server,
                                 advertised,
