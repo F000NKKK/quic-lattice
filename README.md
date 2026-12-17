@@ -69,6 +69,8 @@ After authenticating a pending route, `receive_routed_v1_short_owned_mut` can se
 
 The application disposition can pass STREAM and RESET_STREAM to the connection's registered receive windows through `apply_receive_frames`. This composes existing flow-credit and reassembly rules; FIN alone cannot make a missing prefix readable. The driver still registers streams, applies other controls, and handles errors before releasing reads.
 
+Drivers can use `read_into` on a registered receive direction to distinguish data, pending, clean EOF and reset. Reads reuse the stream ring and preserve cumulative flow-control accounting.
+
 An admitted owned short packet can apply termination before handing any
 frames to the application. A close retains the original owner for its
 reason; ordinary packets received during closing or draining cannot reach

@@ -1,7 +1,9 @@
 use core::fmt;
 use std::collections::HashMap;
 
-use crate::{ApplicationErrorCode, StreamId, StreamReceive, StreamReceiveError, VarInt};
+use crate::{
+    ApplicationErrorCode, StreamId, StreamRead, StreamReceive, StreamReceiveError, VarInt,
+};
 
 /// Failure registering a receive direction or admitting its STREAM data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +103,19 @@ impl<'a> ConnectionReceive<'a> {
         self.streams.get(&id)
     }
 
+    /// Reads a registered direction without reducing cumulative flow-control usage.
+    /// Only call this after the driver has accepted all controls from the packet.
+    pub fn read_into(
+        &mut self,
+        id: StreamId,
+        output: &mut [u8],
+    ) -> Result<StreamRead, ConnectionReceiveError> {
+        self.streams
+            .get_mut(&id)
+            .map(|stream| stream.read_into(output))
+            .ok_or(ConnectionReceiveError::UnknownStream)
+    }
+
     /// Raises the advertised credit for an existing stream.
     pub fn increase_stream_limit(&mut self, id: StreamId, limit: VarInt) -> bool {
         let Some(stream) = self.streams.get_mut(&id) else {
@@ -182,6 +197,58 @@ mod tests {
     }
     fn id(value: u64) -> StreamId {
         StreamId::new(value).unwrap()
+    }
+
+    #[test]
+    fn application_reads_across_wrap_without_confusing_gaps_reset_or_eof() {
+        use core::num::NonZeroUsize;
+
+        let (mut a, mut b) = ([0; 4], [0; 4]);
+        let (mut am, mut bm) = ([0; 1], [0; 1]);
+        let mut connection = ConnectionReceive::new(n(16), 2);
+        connection.register(id(0), &mut a, &mut am, n(8)).unwrap();
+        connection.register(id(4), &mut b, &mut bm, n(8)).unwrap();
+        let data = |len| Ok(StreamRead::Data(NonZeroUsize::new(len).unwrap()));
+        let mut output = [0xff; 5];
+        assert_eq!(
+            connection.read_into(id(8), &mut output),
+            Err(ConnectionReceiveError::UnknownStream)
+        );
+        assert_eq!(
+            connection.read_into(id(0), &mut []),
+            Ok(StreamRead::EmptyOutput)
+        );
+        assert_eq!(
+            connection.read_into(id(0), &mut output),
+            Ok(StreamRead::Pending)
+        );
+        assert_eq!(output, [0xff; 5]);
+        connection.receive(id(0), n(0), b"abc", false).unwrap();
+        assert_eq!(connection.read_into(id(0), &mut output[..2]), data(2));
+        assert_eq!(&output, b"ab\xff\xff\xff");
+        connection.receive(id(0), n(4), b"ef", true).unwrap();
+        assert_eq!(connection.read_into(id(0), &mut output), data(1));
+        assert_eq!(&output, b"cb\xff\xff\xff");
+        assert_eq!(
+            connection.read_into(id(0), &mut output),
+            Ok(StreamRead::Pending)
+        );
+        connection.receive(id(0), n(3), b"d", false).unwrap();
+        assert_eq!(connection.read_into(id(0), &mut output), data(3));
+        assert_eq!(&output, b"def\xff\xff");
+        assert_eq!(
+            connection.read_into(id(0), &mut []),
+            Ok(StreamRead::Finished)
+        );
+        connection.receive(id(4), n(0), b"x", false).unwrap();
+        let code = ApplicationErrorCode::new(12).unwrap();
+        connection.reset(id(4), n(1), code).unwrap();
+        assert_eq!(
+            connection.read_into(id(4), &mut output),
+            Ok(StreamRead::Reset(code))
+        );
+        assert_eq!(&output, b"def\xff\xff");
+        assert_eq!(connection.used(), n(7));
     }
 
     #[test]

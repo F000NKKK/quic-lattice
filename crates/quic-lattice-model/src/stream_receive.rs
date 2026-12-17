@@ -1,4 +1,4 @@
-use core::fmt;
+use core::{fmt, num::NonZeroUsize};
 
 use crate::{ApplicationErrorCode, ReceiveWindow, ReceiveWindowError, VarInt};
 
@@ -29,6 +29,21 @@ impl fmt::Display for StreamReceiveError {
 }
 
 impl std::error::Error for StreamReceiveError {}
+
+/// Result of a synchronous, nonblocking application read from a receive window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamRead {
+    /// This many bytes were copied and consumed, possibly across a ring wrap.
+    Data(NonZeroUsize),
+    /// No contiguous bytes are ready; this does not imply end of stream.
+    Pending,
+    /// The output was empty and the stream has not ended.
+    EmptyOutput,
+    /// The application consumed all bytes through FIN.
+    Finished,
+    /// The receive direction was reset, with the original application code.
+    Reset(ApplicationErrorCode),
+}
 
 /// Receive-side data, FIN and RESET_STREAM accounting for one QUIC stream direction.
 ///
@@ -97,6 +112,22 @@ impl<'a> StreamReceive<'a> {
         } else {
             self.window.consume(amount)
         }
+    }
+
+    /// Reads contiguous bytes into application storage without waiting or allocating.
+    /// Terminal states take precedence even with an empty output. A read which
+    /// delivers the last bytes reports those bytes; the following read reports EOF.
+    pub fn read_into(&mut self, output: &mut [u8]) -> StreamRead {
+        if let Some(code) = self.reset {
+            return StreamRead::Reset(code);
+        }
+        if self.is_finished() {
+            return StreamRead::Finished;
+        }
+        if output.is_empty() {
+            return StreamRead::EmptyOutput;
+        }
+        NonZeroUsize::new(self.window.read(output)).map_or(StreamRead::Pending, StreamRead::Data)
     }
 
     /// Application error from the first accepted reset, distinct from EOF.

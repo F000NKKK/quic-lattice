@@ -21,7 +21,7 @@ mod stream_opening;
 pub use ack_history::{AckAdmission, AckHistory, AckRange};
 pub use stream_opening::{StreamOpening, StreamOpeningError};
 mod stream_receive;
-pub use stream_receive::{StreamReceive, StreamReceiveError};
+pub use stream_receive::{StreamRead, StreamReceive, StreamReceiveError};
 mod receive_window;
 pub use receive_window::{
     BufferedReceiveWindow, ContiguousReceiveStorage, ReceiveWindow, ReceiveWindowError,

@@ -2046,6 +2046,12 @@ pub(super) async fn pending_initial_roundtrip(
                                 stream.front().is_empty(),
                                 "FIN cannot make missing prefix readable"
                             );
+                            let mut bytes = [0xff; 3];
+                            assert_eq!(
+                                receive.read_into(id, &mut bytes),
+                                Ok(quic_lattice_model::StreamRead::Pending)
+                            );
+                            assert_eq!(bytes, [0xff; 3]);
                         } else {
                             assert_eq!(stream.front(), b"dns");
                         }
@@ -2063,8 +2069,21 @@ pub(super) async fn pending_initial_roundtrip(
                 );
             }
             assert_eq!(receive.used(), VarInt::new(3).unwrap());
-            assert!(receive.consume(id, 3));
-            assert!(receive.stream(id).unwrap().is_finished());
+            let mut bytes = [0xff; 4];
+            for index in 0..3 {
+                assert_eq!(
+                    receive.read_into(id, &mut bytes[index..index + 1]),
+                    Ok(quic_lattice_model::StreamRead::Data(
+                        core::num::NonZeroUsize::MIN
+                    )),
+                );
+            }
+            assert_eq!(bytes, *b"dns\xff");
+            assert_eq!(
+                receive.read_into(id, &mut bytes),
+                Ok(quic_lattice_model::StreamRead::Finished)
+            );
+            assert_eq!(receive.used(), VarInt::new(3).unwrap());
             return;
         }
         let mut unavailable = LocalConnectionIds::new(0).unwrap();
