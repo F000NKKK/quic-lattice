@@ -71,6 +71,8 @@ The application disposition can pass STREAM and RESET_STREAM to the connection's
 
 Drivers can use `read_into` on a registered receive direction to distinguish data, pending, clean EOF and reset. Reads reuse the stream ring and preserve cumulative flow-control accounting.
 
+After verifying a peer opening frame, the driver can register a receive direction with `register_peer`. It validates the class and cumulative stream count, uses locally advertised byte credit, and advances the opening watermark only once storage is installed.
+
 An admitted owned short packet can apply termination before handing any
 frames to the application. A close retains the original owner for its
 reason; ordinary packets received during closing or draining cannot reach

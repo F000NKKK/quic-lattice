@@ -1923,10 +1923,10 @@ pub(super) async fn pending_initial_roundtrip(
             assert_eq!(routes.next_deadline(), None);
             assert!(issued.lookup(&issued_id).is_none());
             assert!(issued.lookup(&secondary_id).is_none());
-            let (generation, tls, _, _, _) = established.lookup(&issued_id).unwrap();
+            let (generation, live_tls, _, _, _) = established.lookup(&issued_id).unwrap();
             assert_eq!(*generation, FIXTURE_GENERATION);
-            assert!(!tls.is_handshaking());
-            assert_eq!(tls.alpn_protocol(), Some(b"h3".as_slice()));
+            assert!(!live_tls.is_handshaking());
+            assert_eq!(live_tls.alpn_protocol(), Some(b"h3".as_slice()));
             assert_eq!(
                 storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
                 storage_address
@@ -1947,12 +1947,19 @@ pub(super) async fn pending_initial_roundtrip(
             };
             let mut receive_window = [0; 8];
             let mut receive_bitmap = [0; 1];
-            let credit = VarInt::new(8).unwrap();
+            let authenticated_parameters = tls.quic_transport_parameters().unwrap();
+            assert_eq!(authenticated_parameters, server_params);
+            let advertised =
+                quic_lattice_wire::decode_initial_credit(authenticated_parameters).unwrap();
+            let mut openings = quic_lattice_model::StreamOpening::new(
+                quic_lattice_model::EndpointRole::Client,
+                quic_lattice_model::Direction::Bidirectional,
+                advertised.streams_bidi,
+            )
+            .unwrap();
             let id = quic_lattice_model::StreamId::new(0).unwrap();
-            let mut receive = quic_lattice_model::ConnectionReceive::new(credit, 1);
-            receive
-                .register(id, &mut receive_window, &mut receive_bitmap, credit)
-                .unwrap();
+            let mut receive = quic_lattice_model::ConnectionReceive::new(advertised.max_data, 1);
+            let mut receive_storage = Some((&mut receive_window[..], &mut receive_bitmap[..]));
             let mut termination = quic_lattice_model::ConnectionTermination::Open;
             let header =
                 ShortHeader::new(&issued_id, PacketNumberWidth::Two, false, false).unwrap();
@@ -2036,6 +2043,20 @@ pub(super) async fn pending_initial_roundtrip(
                                 Duration::from_secs(1),
                             )
                             .unwrap();
+                        if let Some((bytes, bitmap)) = receive_storage.take() {
+                            assert_eq!(openings.opened_count(), VarInt::ZERO);
+                            receive
+                                .register_peer(
+                                    id,
+                                    bytes,
+                                    bitmap,
+                                    quic_lattice_model::EndpointRole::Server,
+                                    advertised,
+                                    &mut openings,
+                                )
+                                .unwrap();
+                        }
+                        assert_eq!(openings.opened_count(), VarInt::new(1).unwrap());
                         let new_bytes = dispatch.apply_receive_frames(&mut receive).unwrap();
                         assert_eq!(new_bytes, index + 1);
                         let stream = receive.stream(id).unwrap();

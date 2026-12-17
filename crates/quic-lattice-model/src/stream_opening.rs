@@ -93,17 +93,26 @@ impl StreamOpening {
     /// true if the high watermark grew, false if it was already covered.
     /// No state is changed when a different class or excessive ID is rejected.
     pub fn observe(&mut self, id: StreamId) -> Result<bool, StreamOpeningError> {
+        let count = self.checked_observation(id)?;
+        Ok(self.record_observation(count))
+    }
+
+    pub(crate) fn checked_observation(&self, id: StreamId) -> Result<VarInt, StreamOpeningError> {
         if id.initiator() != self.initiator || id.direction() != self.direction {
             return Err(StreamOpeningError::WrongClass);
         }
-        let opened = VarInt::new(id.ordinal() + 1).expect("count fits in 62 bits");
-        if opened > self.limit {
+        let count = VarInt::new(id.ordinal() + 1).expect("count fits in 62 bits");
+        if count > self.limit {
             return Err(StreamOpeningError::StreamLimit);
         }
-        if opened <= self.opened {
-            return Ok(false);
+        Ok(count)
+    }
+
+    pub(crate) fn record_observation(&mut self, count: VarInt) -> bool {
+        if count <= self.opened {
+            return false;
         }
-        self.opened = opened;
-        Ok(true)
+        self.opened = count;
+        true
     }
 }

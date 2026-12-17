@@ -2,7 +2,8 @@ use core::fmt;
 use std::collections::HashMap;
 
 use crate::{
-    ApplicationErrorCode, StreamId, StreamRead, StreamReceive, StreamReceiveError, VarInt,
+    ApplicationErrorCode, EndpointRole, InitialCredit, StreamId, StreamOpening, StreamOpeningError,
+    StreamRead, StreamReceive, StreamReceiveError, VarInt,
 };
 
 /// Failure registering a receive direction or admitting its STREAM data.
@@ -37,13 +38,33 @@ impl fmt::Display for ConnectionReceiveError {
 
 impl std::error::Error for ConnectionReceiveError {}
 
+/// Failure atomically admitting a peer stream and its receive direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerReceiveRegistrationError {
+    /// The peer stream ID cannot open in this class.
+    Opening(StreamOpeningError),
+    /// The receive storage or metadata is unavailable.
+    Receive(ConnectionReceiveError),
+}
+
+impl fmt::Display for PeerReceiveRegistrationError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Opening(error) => fmt::Display::fmt(error, out),
+            Self::Receive(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for PeerReceiveRegistrationError {}
+
 /// Connection-level MAX_DATA accounting for registered STREAM receive directions.
 ///
 /// Shares the exact stream-local reassembly model, with a bounded metadata
 /// table and caller-owned receive buffers. Charges the sum of stream end-offset
 /// high watermarks (RFC 9000 §4.1), not the count of distinct buffered bytes.
-/// Stream initiation, negotiated MAX_STREAMS and retirement
-/// are outside this model; completed entries remain registered.
+/// The driver owns the opening counters, stream retirement and frame policy.
+/// Completed entries remain registered.
 pub struct ConnectionReceive<'a> {
     streams: HashMap<StreamId, StreamReceive<'a>>,
     capacity: usize,
@@ -95,6 +116,39 @@ impl<'a> ConnectionReceive<'a> {
         let stream = StreamReceive::new(bytes, occupancy, limit)
             .ok_or(ConnectionReceiveError::InvalidStorage)?;
         self.streams.insert(id, stream);
+        Ok(())
+    }
+
+    /// Admit a peer-initiated stream after verifying the opening frame, using
+    /// the receive credit the local endpoint advertised in its transport parameters.
+    /// The class counter may include later MAX_STREAMS increases. A failed
+    /// registration leaves its opening watermark unchanged. Implicit lower
+    /// ordinals need no storage until the driver registers them separately.
+    pub fn register_peer(
+        &mut self,
+        id: StreamId,
+        bytes: &'a mut [u8],
+        occupancy: &'a mut [u8],
+        local: EndpointRole,
+        advertised: InitialCredit,
+        opening: &mut StreamOpening,
+    ) -> Result<(), PeerReceiveRegistrationError> {
+        if id.initiator() == local {
+            return Err(PeerReceiveRegistrationError::Opening(
+                StreamOpeningError::WrongClass,
+            ));
+        }
+        let count = opening
+            .checked_observation(id)
+            .map_err(PeerReceiveRegistrationError::Opening)?;
+        // The advertiser is this receiver, and therefore the peer from the
+        // point of view of the sender whose byte limit is selected here.
+        let limit = advertised
+            .send_limit(id, local)
+            .expect("peer-initiated streams can send");
+        self.register(id, bytes, occupancy, limit)
+            .map_err(PeerReceiveRegistrationError::Receive)?;
+        opening.record_observation(count);
         Ok(())
     }
 
@@ -197,6 +251,129 @@ mod tests {
     }
     fn id(value: u64) -> StreamId {
         StreamId::new(value).unwrap()
+    }
+
+    #[test]
+    fn peer_receive_registration_commits_opening_only_with_valid_storage_and_credit() {
+        use crate::Direction;
+
+        let mut connection = ConnectionReceive::new(n(20), 2);
+        let mut opening =
+            StreamOpening::new(EndpointRole::Client, Direction::Bidirectional, n(3)).unwrap();
+        let initial = InitialCredit {
+            bidi_remote: n(4),
+            bidi_local: n(18),
+            uni: n(1),
+            streams_bidi: n(3),
+            ..InitialCredit::default()
+        };
+        let (mut a, mut b, mut c, mut scratch) = ([0; 8], [0; 8], [0; 8], [0; 8]);
+        let (mut am, mut cm, mut sm, mut empty) = ([0; 1], [0; 1], [0; 1], []);
+        let local = EndpointRole::Server;
+        assert_eq!(
+            connection.register_peer(id(12), &mut scratch, &mut sm, local, initial, &mut opening),
+            Err(PeerReceiveRegistrationError::Opening(
+                StreamOpeningError::StreamLimit
+            ))
+        );
+        assert_eq!(
+            connection.register_peer(id(1), &mut a, &mut am, local, initial, &mut opening),
+            Err(PeerReceiveRegistrationError::Opening(
+                StreamOpeningError::WrongClass
+            ))
+        );
+        assert_eq!(
+            connection.register_peer(id(8), &mut b, &mut empty, local, initial, &mut opening),
+            Err(PeerReceiveRegistrationError::Receive(
+                ConnectionReceiveError::InvalidStorage
+            ))
+        );
+        assert_eq!(opening.opened_count(), n(0));
+        assert!(connection.stream(id(8)).is_none());
+        assert_eq!(
+            connection.register_peer(id(4), &mut c, &mut cm, local, initial, &mut opening),
+            Ok(())
+        );
+        assert_eq!(opening.opened_count(), n(2));
+        let (mut lower, mut lower_m) = ([0; 8], [0; 1]);
+        connection
+            .register_peer(
+                id(0),
+                &mut lower,
+                &mut lower_m,
+                local,
+                initial,
+                &mut opening,
+            )
+            .unwrap();
+        assert_eq!(opening.opened_count(), n(2));
+        let (mut extra, mut extra_m) = ([0; 8], [0; 1]);
+        assert_eq!(
+            connection.register_peer(
+                id(8),
+                &mut extra,
+                &mut extra_m,
+                local,
+                initial,
+                &mut opening
+            ),
+            Err(PeerReceiveRegistrationError::Receive(
+                ConnectionReceiveError::Capacity
+            ))
+        );
+        assert_eq!(opening.opened_count(), n(2));
+        assert_eq!(
+            connection.receive(id(4), n(0), b"abcde", false),
+            Err(ConnectionReceiveError::Stream(
+                StreamReceiveError::FlowControl
+            ))
+        );
+        assert_eq!(connection.used(), n(0));
+        assert_eq!(connection.receive(id(4), n(0), b"abcd", true), Ok(4));
+        assert_eq!(connection.used(), n(4));
+    }
+
+    #[test]
+    fn peer_unidirectional_registration_uses_its_own_counter_and_byte_limit() {
+        use crate::Direction;
+
+        let mut connection = ConnectionReceive::new(n(20), 2);
+        let mut opening =
+            StreamOpening::new(EndpointRole::Server, Direction::Unidirectional, n(1)).unwrap();
+        let initial = InitialCredit {
+            streams_uni: n(1),
+            bidi_remote: n(18),
+            uni: n(1),
+            ..InitialCredit::default()
+        };
+        let (mut data, mut unused) = ([0; 8], [0; 8]);
+        let (mut bitmap, mut unused_bitmap) = ([0; 1], [0; 1]);
+        let local = EndpointRole::Client;
+        assert_eq!(
+            connection.register_peer(
+                id(1),
+                &mut unused,
+                &mut unused_bitmap,
+                local,
+                initial,
+                &mut opening
+            ),
+            Err(PeerReceiveRegistrationError::Opening(
+                StreamOpeningError::WrongClass
+            )),
+        );
+        assert_eq!(opening.opened_count(), n(0));
+        connection
+            .register_peer(id(3), &mut data, &mut bitmap, local, initial, &mut opening)
+            .unwrap();
+        assert_eq!(opening.opened_count(), n(1));
+        assert_eq!(
+            connection.receive(id(3), n(0), b"xx", false),
+            Err(ConnectionReceiveError::Stream(
+                StreamReceiveError::FlowControl
+            ))
+        );
+        assert_eq!(connection.receive(id(3), n(0), b"x", true), Ok(1));
     }
 
     #[test]

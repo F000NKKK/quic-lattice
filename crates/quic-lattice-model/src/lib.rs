@@ -8,7 +8,9 @@ pub const V1_MIN_DATAGRAM_BYTES: usize = 1200;
 mod connection_idle;
 pub use connection_idle::ConnectionIdle;
 mod connection_receive;
-pub use connection_receive::{ConnectionReceive, ConnectionReceiveError};
+pub use connection_receive::{
+    ConnectionReceive, ConnectionReceiveError, PeerReceiveRegistrationError,
+};
 mod connection_send;
 pub use connection_send::{ConnectionSend, ConnectionSendError, SendReservation};
 mod crypto_retained;
