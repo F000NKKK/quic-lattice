@@ -456,3 +456,66 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+    use core::time::Duration;
+    use quic_lattice_model::{
+        ConnectionReceive, ConnectionReceiveError, ConnectionTermination, StreamId, VarInt,
+    };
+
+    fn admitted(bytes: &[u8]) -> OwnedShortPacket<&[u8]> {
+        OwnedShortPacket {
+            number: PacketNumber::new(0).unwrap(),
+            spin: false,
+            plaintext: OwnedBuffer::new(bytes),
+        }
+    }
+
+    #[test]
+    fn read_admission_honors_peer_close_and_stream_reset_without_false_eof() {
+        let id = StreamId::new(0).unwrap();
+        let limit = VarInt::new(8).unwrap();
+        let mut bytes = [0; 8];
+        let mut bitmap = [0; 1];
+        let mut receiver = ConnectionReceive::new(limit, 1);
+        receiver
+            .register(id, &mut bytes, &mut bitmap, limit)
+            .unwrap();
+        let mut state = ConnectionTermination::Open;
+        let pto = Duration::from_secs(1);
+
+        // A trailing frame that cannot be parsed must never reach receive.
+        assert!(
+            admitted(b"\x0a\x00\x01x\x1d")
+                .dispatch_termination(&mut state, Duration::ZERO, pto)
+                .is_err()
+        );
+        assert_eq!(receiver.used(), VarInt::ZERO);
+        let reset = admitted(b"\x0a\x00\x01x\x05\x00\x01\x04\x00\x02\x03")
+            .dispatch_termination(&mut state, Duration::ZERO, pto)
+            .unwrap();
+        assert_eq!(reset.apply_receive_frames(&mut receiver).unwrap(), 1);
+        assert_eq!(receiver.used(), VarInt::new(3).unwrap());
+        let stream = receiver.stream(id).unwrap();
+        assert!(stream.front().is_empty());
+        assert_eq!(stream.reset_code().unwrap().get(), 2);
+        assert!(!stream.is_finished());
+
+        let unknown = admitted(b"\x0b\x04\x01x")
+            .dispatch_termination(&mut state, Duration::ZERO, pto)
+            .unwrap();
+        assert!(matches!(
+            unknown.apply_receive_frames(&mut receiver),
+            Err(super::super::ShortStreamReceiveError::Receive(
+                ConnectionReceiveError::UnknownStream
+            ))
+        ));
+        let closing = admitted(b"\x0b\x04\x01x\x1d\x00\x00")
+            .dispatch_termination(&mut state, Duration::ZERO, pto)
+            .unwrap();
+        assert_eq!(closing.apply_receive_frames(&mut receiver).unwrap(), 0);
+        assert_eq!(receiver.used(), VarInt::new(3).unwrap());
+    }
+}

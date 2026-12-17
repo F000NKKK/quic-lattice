@@ -67,6 +67,8 @@ Connection close frames distinguish transport and application codes; received re
 
 After authenticating a pending route, `receive_routed_v1_short_owned_mut` can select the path, remote keys and ACK history directly from the driver's mutable live entry. Native loopback checks the first STREAM/FIN and releases a duplicate without handing its frames to the application. This is a driver primitive, not a complete endpoint.
 
+The application disposition can pass STREAM and RESET_STREAM to the connection's registered receive windows through `apply_receive_frames`. This composes existing flow-credit and reassembly rules; FIN alone cannot make a missing prefix readable. The driver still registers streams, applies other controls, and handles errors before releasing reads.
+
 An admitted owned short packet can apply termination before handing any
 frames to the application. A close retains the original owner for its
 reason; ordinary packets received during closing or draining cannot reach

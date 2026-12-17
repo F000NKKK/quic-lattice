@@ -10,7 +10,7 @@ pub use owned::{
     receive_routed_v1_short_owned, receive_routed_v1_short_owned_mut,
 };
 mod stream;
-pub use dispatch::{OwnedPeerClose, ShortDispatch};
+pub use dispatch::{OwnedPeerClose, ShortDispatch, ShortStreamReceiveError};
 pub use owned::{OwnedShortAdmission, OwnedShortError, OwnedShortPacket, receive_v1_short_owned};
 
 pub use ack::{AckPacketError, TrackedAck, seal_tracked_ack_v1_short};

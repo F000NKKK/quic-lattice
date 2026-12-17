@@ -1,9 +1,13 @@
 //! Connection-control dispatch for authenticated, owned short packets.
 
-use core::{ops::Range, time::Duration};
+use core::{fmt, ops::Range, time::Duration};
 
-use quic_lattice_model::{ConnectionTermination, PathChallenges, PathProof};
-use quic_lattice_wire::{CloseKind, ConnectionCloseRef, FrameError, FrameRef, PathProbe};
+use quic_lattice_model::{
+    ConnectionReceive, ConnectionReceiveError, ConnectionTermination, PathChallenges, PathProof,
+};
+use quic_lattice_wire::{
+    CloseKind, ConnectionCloseRef, FrameError, FrameRef, PathProbe, StreamControl,
+};
 
 use super::OwnedShortPacket;
 
@@ -19,6 +23,77 @@ pub enum ShortDispatch<B> {
     Closing,
     /// Draining or closed: discard the datagram and send nothing.
     Discard,
+}
+
+/// Why application stream frames were not admitted to the connection.
+#[derive(Debug)]
+pub enum ShortStreamReceiveError {
+    /// An invalid or unsupported frame in the application payload.
+    Frame(FrameError),
+    /// A stream or the connection rejected the frame.
+    Receive(ConnectionReceiveError),
+}
+
+impl fmt::Display for ShortStreamReceiveError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(error) => fmt::Display::fmt(error, out),
+            Self::Receive(error) => fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+impl std::error::Error for ShortStreamReceiveError {}
+
+impl<B: AsRef<[u8]>> ShortDispatch<B> {
+    /// From the authenticated application disposition, apply STREAM and
+    /// RESET_STREAM to already registered receive directions in wire order.
+    /// No bytes are delivered on a terminal disposition. The return value
+    /// counts newly buffered bytes, not bytes readable after a possible reset.
+    ///
+    /// Run connection/path control first to validate the frame sequence. This
+    /// method borrows the packet and leaves ACK and sending-direction controls
+    /// for the driver. If a receive limit or stream state rejects a frame,
+    /// earlier frames are not rolled back; the driver must handle the error
+    /// before publishing any reads for this datagram.
+    pub fn apply_receive_frames(
+        &self,
+        receiver: &mut ConnectionReceive<'_>,
+    ) -> Result<usize, ShortStreamReceiveError> {
+        let Self::Application(packet) = self else {
+            return Ok(0);
+        };
+        let mut rest = packet.payload();
+        let mut added = 0;
+        while !rest.is_empty() {
+            let (frame, remaining) =
+                FrameRef::parse(rest).map_err(ShortStreamReceiveError::Frame)?;
+            match frame {
+                FrameRef::Stream {
+                    id,
+                    offset,
+                    data,
+                    fin,
+                } => {
+                    added += receiver
+                        .receive(id, offset, data, fin)
+                        .map_err(ShortStreamReceiveError::Receive)?;
+                }
+                FrameRef::StreamControl(StreamControl::Reset {
+                    id,
+                    code,
+                    final_size,
+                }) => {
+                    receiver
+                        .reset(id, final_size, code)
+                        .map_err(ShortStreamReceiveError::Receive)?;
+                }
+                _ => {}
+            }
+            rest = remaining;
+        }
+        Ok(added)
+    }
 }
 
 /// A peer close retains the original packet owner, lending only its reason.

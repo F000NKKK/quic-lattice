@@ -1945,22 +1945,45 @@ pub(super) async fn pending_initial_roundtrip(
             use quic_lattice_platform::routing::{
                 ShortReceiveContext, receive_routed_v1_short_owned_mut,
             };
-            let number = PacketNumber::new(0).unwrap();
+            let mut receive_window = [0; 8];
+            let mut receive_bitmap = [0; 1];
+            let credit = VarInt::new(8).unwrap();
+            let id = quic_lattice_model::StreamId::new(0).unwrap();
+            let mut receive = quic_lattice_model::ConnectionReceive::new(credit, 1);
+            receive
+                .register(id, &mut receive_window, &mut receive_bitmap, credit)
+                .unwrap();
+            let mut termination = quic_lattice_model::ConnectionTermination::Open;
             let header =
                 ShortHeader::new(&issued_id, PacketNumberWidth::Two, false, false).unwrap();
-            let mut wire = [0; 128];
-            let stream = b"\x0b\x00\x03dns"; // Client bidirectional stream 0 with FIN.
+            let frames = [
+                b"\x0f\x00\x02\x01s".as_slice(),
+                b"\x0a\x00\x02dn".as_slice(),
+            ];
             let start = header.payload_offset();
-            wire[start..start + stream.len()].copy_from_slice(stream);
-            let length = seal_v1_short_in_place(
-                &header,
-                number,
-                stream.len(),
-                &mut wire,
-                &RustlsPacketSealer(&client_application.local),
-            )
-            .unwrap();
-            for (permit, duplicate) in [(false, false), (true, false), (true, true)] {
+            let mut wires = [[0; 128]; 2];
+            let mut lengths = [0; 2];
+            for (index, frame) in frames.iter().enumerate() {
+                let wire = &mut wires[index];
+                wire[start..start + frame.len()].copy_from_slice(frame);
+                lengths[index] = seal_v1_short_in_place(
+                    &header,
+                    PacketNumber::new(index as u64).unwrap(),
+                    frame.len(),
+                    wire,
+                    &RustlsPacketSealer(&client_application.local),
+                )
+                .unwrap();
+            }
+            for (index, permit, duplicate) in [
+                (0, false, false),
+                (0, true, false),
+                (0, true, true),
+                (1, true, false),
+            ] {
+                let number = PacketNumber::new(index as u64).unwrap();
+                let wire = &wires[index];
+                let length = lengths[index];
                 tx.send_to(&wire[..length], path.local).await.unwrap();
                 let mut lease = storage_pool.try_acquire().unwrap();
                 assert_eq!(lease.as_ref().as_ptr(), storage_address);
@@ -2006,18 +2029,26 @@ pub(super) async fn pending_initial_roundtrip(
                             packet.payload().as_ptr(),
                             storage_address.wrapping_add(header.payload_offset()),
                         );
-                        let (frame, remaining) =
-                            quic_lattice_wire::FrameRef::parse(packet.payload()).unwrap();
-                        assert!(remaining.is_empty());
-                        assert_eq!(
-                            frame,
-                            quic_lattice_wire::FrameRef::Stream {
-                                id: quic_lattice_model::StreamId::new(0).unwrap(),
-                                offset: VarInt::ZERO,
-                                fin: true,
-                                data: b"dns",
-                            }
-                        );
+                        let dispatch = packet
+                            .dispatch_termination(
+                                &mut termination,
+                                Duration::ZERO,
+                                Duration::from_secs(1),
+                            )
+                            .unwrap();
+                        let new_bytes = dispatch.apply_receive_frames(&mut receive).unwrap();
+                        assert_eq!(new_bytes, index + 1);
+                        let stream = receive.stream(id).unwrap();
+                        assert_eq!(stream.final_size(), VarInt::new(3));
+                        assert!(!stream.is_finished());
+                        if index == 0 {
+                            assert!(
+                                stream.front().is_empty(),
+                                "FIN cannot make missing prefix readable"
+                            );
+                        } else {
+                            assert_eq!(stream.front(), b"dns");
+                        }
                         assert!(matches!(
                             storage_pool.try_acquire(),
                             Err(PoolError::Exhausted)
@@ -2031,6 +2062,9 @@ pub(super) async fn pending_initial_roundtrip(
                     storage_address
                 );
             }
+            assert_eq!(receive.used(), VarInt::new(3).unwrap());
+            assert!(receive.consume(id, 3));
+            assert!(receive.stream(id).unwrap().is_finished());
             return;
         }
         let mut unavailable = LocalConnectionIds::new(0).unwrap();
