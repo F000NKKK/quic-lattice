@@ -156,21 +156,81 @@ pub fn receive_routed_v1_short_owned<
     const N: usize,
 >(
     routes: &'r LocalConnectionIds<T, WIDTH>,
-    mut datagram: OwnedBuffer<B>,
+    datagram: OwnedBuffer<B>,
     truncated: bool,
     select: impl FnOnce(&'r T) -> Option<ShortReceiveContext<'s, P, N>>,
 ) -> Result<Option<RoutedShortAdmission<'r, T, B>>, RoutedShortError<P::Error>> {
-    if truncated {
-        return Err(RoutedShortError::Header(HeaderError::Truncated));
-    }
-    let input = datagram.as_mut();
-    let prefix = ShortHeaderRef::parse_v1(input, WIDTH).map_err(RoutedShortError::Header)?;
-    let Some(route) = routes.lookup(prefix.destination_id()) else {
+    let destination = short_destination::<WIDTH>(datagram.as_ref(), truncated)
+        .map_err(RoutedShortError::Header)?;
+    let Some(route) = routes.lookup(destination) else {
         return Ok(None);
     };
     let Some(context) = select(route) else {
         return Ok(None);
     };
+    let admission = admit_selected_short::<P, B, WIDTH, N>(datagram, context)
+        .map_err(RoutedShortError::Receive)?;
+    Ok(Some(RoutedShortAdmission { route, admission }))
+}
+
+/// An admitted short datagram and its exclusively borrowed live route.
+#[derive(Debug)]
+pub struct RoutedShortAdmissionMut<'a, T, B> {
+    /// Selected connection, ready for application frame dispatch by the owner.
+    pub route: &'a mut T,
+    /// Authentication and packet-number admission for that route.
+    pub admission: OwnedShortAdmission<B>,
+}
+
+/// Like [receive_routed_v1_short_owned], but the keys and ACK history may
+/// belong directly to the live route. Selection enforces path policy before
+/// decryption; the exclusive route borrow then returns with the admission.
+pub fn receive_routed_v1_short_owned_mut<
+    'r,
+    T,
+    P: LongPacketProtection,
+    B: AsRef<[u8]> + AsMut<[u8]>,
+    const WIDTH: usize,
+    const N: usize,
+>(
+    routes: &'r mut LocalConnectionIds<T, WIDTH>,
+    datagram: OwnedBuffer<B>,
+    truncated: bool,
+    select: impl for<'s> FnOnce(&'s mut T) -> Option<ShortReceiveContext<'s, P, N>>,
+) -> Result<Option<RoutedShortAdmissionMut<'r, T, B>>, RoutedShortError<P::Error>> {
+    let destination = short_destination::<WIDTH>(datagram.as_ref(), truncated)
+        .map_err(RoutedShortError::Header)?;
+    let Some(route) = routes.lookup_mut(destination) else {
+        return Ok(None);
+    };
+    let Some(context) = select(route) else {
+        return Ok(None);
+    };
+    let admission = admit_selected_short::<P, B, WIDTH, N>(datagram, context)
+        .map_err(RoutedShortError::Receive)?;
+    Ok(Some(RoutedShortAdmissionMut { route, admission }))
+}
+
+fn short_destination<const WIDTH: usize>(
+    input: &[u8],
+    truncated: bool,
+) -> Result<&[u8], HeaderError> {
+    if truncated {
+        return Err(HeaderError::Truncated);
+    }
+    Ok(ShortHeaderRef::parse_v1(input, WIDTH)?.destination_id())
+}
+
+fn admit_selected_short<
+    P: LongPacketProtection,
+    B: AsRef<[u8]> + AsMut<[u8]>,
+    const WIDTH: usize,
+    const N: usize,
+>(
+    mut datagram: OwnedBuffer<B>,
+    context: ShortReceiveContext<'_, P, N>,
+) -> Result<OwnedShortAdmission<B>, OwnedShortError<P::Error>> {
+    let input = datagram.as_mut();
     let base = input.as_ptr().addr();
     let opened = verify_routed_v1_short(
         input,
@@ -179,12 +239,8 @@ pub fn receive_routed_v1_short_owned<
         context.expected_phase,
         context.protection,
     )
-    .map_err(|error| RoutedShortError::Receive(OwnedShortError::Verification(error)))?;
-    let plaintext = OwnedPlaintext::checked(opened, base).map_err(RoutedShortError::Receive)?;
-    let admission = plaintext
-        .admit(datagram, context.history)
-        .map_err(RoutedShortError::Receive)?;
-    Ok(Some(RoutedShortAdmission { route, admission }))
+    .map_err(OwnedShortError::Verification)?;
+    OwnedPlaintext::checked(opened, base)?.admit(datagram, context.history)
 }
 
 struct OwnedPlaintext {

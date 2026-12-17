@@ -31,7 +31,8 @@ pub use initial::{
 };
 
 pub use crate::packet::short::{
-    RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,
+    RoutedShortAdmission, RoutedShortAdmissionMut, RoutedShortError, ShortReceiveContext,
+    receive_routed_v1_short_owned, receive_routed_v1_short_owned_mut,
 };
 
 /// Reads the first v1 packet's destination ID and borrows its route handle.

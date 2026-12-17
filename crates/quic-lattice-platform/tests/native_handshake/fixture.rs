@@ -1867,7 +1867,13 @@ pub(super) async fn pending_initial_roundtrip(
                     conversions.set(conversions.get() + 1);
                     // The driver retains TLS but no longer needs Initial reassembly storage.
                     let (tls, _, generation) = owner.into_parts().unwrap();
-                    (generation, tls, application.borrow_mut().take().unwrap())
+                    (
+                        generation,
+                        tls,
+                        application.borrow_mut().take().unwrap(),
+                        path.peer,
+                        AckHistory::<4>::new(),
+                    )
                 };
             let mut denied = LocalConnectionIds::new(0).unwrap();
             assert!(matches!(
@@ -1917,7 +1923,7 @@ pub(super) async fn pending_initial_roundtrip(
             assert_eq!(routes.next_deadline(), None);
             assert!(issued.lookup(&issued_id).is_none());
             assert!(issued.lookup(&secondary_id).is_none());
-            let (generation, tls, _) = established.lookup(&issued_id).unwrap();
+            let (generation, tls, _, _, _) = established.lookup(&issued_id).unwrap();
             assert_eq!(*generation, FIXTURE_GENERATION);
             assert!(!tls.is_handshaking());
             assert_eq!(tls.alpn_protocol(), Some(b"h3".as_slice()));
@@ -1932,41 +1938,99 @@ pub(super) async fn pending_initial_roundtrip(
                     .is_some()
             );
 
+            use async_lattice::io::OwnedBuffer;
             use quic_lattice_platform::packet::{
-                ShortHeader, open_v1_short, seal_v1_short_in_place,
+                OwnedShortAdmission, ShortHeader, seal_v1_short_in_place,
             };
-            use quic_lattice_platform::routing::route_existing_v1;
+            use quic_lattice_platform::routing::{
+                ShortReceiveContext, receive_routed_v1_short_owned_mut,
+            };
             let number = PacketNumber::new(0).unwrap();
             let header =
                 ShortHeader::new(&issued_id, PacketNumberWidth::Two, false, false).unwrap();
             let mut wire = [0; 128];
-            wire[header.payload_offset()] = 1; // PING
+            let stream = b"\x0b\x00\x03dns"; // Client bidirectional stream 0 with FIN.
+            let start = header.payload_offset();
+            wire[start..start + stream.len()].copy_from_slice(stream);
             let length = seal_v1_short_in_place(
                 &header,
                 number,
-                2,
+                stream.len(),
                 &mut wire,
                 &RustlsPacketSealer(&client_application.local),
             )
             .unwrap();
-            tx.send_to(&wire[..length], path.local).await.unwrap();
-            let meta = rx.recv_from(&mut wire).await.unwrap();
-            assert_eq!(meta.peer, path.peer);
-            let (generation, _, keys) =
-                route_existing_v1(&established, &wire[..meta.len], meta.truncated)
-                    .unwrap()
-                    .expect("next datagram is routed directly to the live entry");
-            assert_eq!(*generation, FIXTURE_GENERATION);
-            let plain = open_v1_short(
-                &mut wire[..meta.len],
-                issued_id.len(),
-                None,
-                false,
-                &RustlsPacketOpener(&keys.remote),
-            )
-            .unwrap();
-            assert_eq!(plain.number(), number);
-            assert_eq!(plain.payload(), [1, 0]);
+            for (permit, duplicate) in [(false, false), (true, false), (true, true)] {
+                tx.send_to(&wire[..length], path.local).await.unwrap();
+                let mut lease = storage_pool.try_acquire().unwrap();
+                assert_eq!(lease.as_ref().as_ptr(), storage_address);
+                let meta = rx.recv_from(lease.as_mut()).await.unwrap();
+                let mut datagram = OwnedBuffer::new(lease);
+                datagram.retain(0..meta.len).unwrap();
+                let admitted = receive_routed_v1_short_owned_mut(
+                    &mut established,
+                    datagram,
+                    meta.truncated,
+                    |route| {
+                        (permit && meta.peer == route.3).then_some(ShortReceiveContext {
+                            history: &mut route.4,
+                            expected_phase: false,
+                            protection: &route.2.remote,
+                        })
+                    },
+                )
+                .unwrap();
+                if !permit {
+                    assert!(admitted.is_none());
+                    assert!(
+                        established
+                            .lookup(&issued_id)
+                            .unwrap()
+                            .4
+                            .ranges()
+                            .is_empty()
+                    );
+                    assert_eq!(
+                        storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+                        storage_address
+                    );
+                    continue;
+                }
+                let admitted = admitted.expect("datagram selects the authenticated route");
+                assert_eq!(admitted.route.0, FIXTURE_GENERATION);
+                assert_eq!(admitted.route.4.ranges()[0].largest, number.get());
+                match admitted.admission {
+                    OwnedShortAdmission::New(packet) if !duplicate => {
+                        assert_eq!(packet.number(), number);
+                        assert_eq!(
+                            packet.payload().as_ptr(),
+                            storage_address.wrapping_add(header.payload_offset()),
+                        );
+                        let (frame, remaining) =
+                            quic_lattice_wire::FrameRef::parse(packet.payload()).unwrap();
+                        assert!(remaining.is_empty());
+                        assert_eq!(
+                            frame,
+                            quic_lattice_wire::FrameRef::Stream {
+                                id: quic_lattice_model::StreamId::new(0).unwrap(),
+                                offset: VarInt::ZERO,
+                                fin: true,
+                                data: b"dns",
+                            }
+                        );
+                        assert!(matches!(
+                            storage_pool.try_acquire(),
+                            Err(PoolError::Exhausted)
+                        ));
+                    }
+                    OwnedShortAdmission::Duplicate if duplicate => {}
+                    other => panic!("unexpected admission: {other:?}"),
+                }
+                assert_eq!(
+                    storage_pool.try_acquire().unwrap().as_ref().as_ptr(),
+                    storage_address
+                );
+            }
             return;
         }
         let mut unavailable = LocalConnectionIds::new(0).unwrap();

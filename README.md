@@ -65,6 +65,8 @@ The wire layer also reads and writes RESET_STREAM and STOP_SENDING in caller sto
 
 Connection close frames distinguish transport and application codes; received reason bytes are borrowed. A native UDP test sends an encrypted application close and drives the peer from draining to closed. A production driver still owns the socket, close retransmission policy and path checks.
 
+After authenticating a pending route, `receive_routed_v1_short_owned_mut` can select the path, remote keys and ACK history directly from the driver's mutable live entry. Native loopback checks the first STREAM/FIN and releases a duplicate without handing its frames to the application. This is a driver primitive, not a complete endpoint.
+
 An admitted owned short packet can apply termination before handing any
 frames to the application. A close retains the original owner for its
 reason; ordinary packets received during closing or draining cannot reach

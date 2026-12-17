@@ -82,6 +82,12 @@ impl<T, const WIDTH: usize> LocalConnectionIds<T, WIDTH> {
         self.lookup_entry(id).map(|(_, route)| route)
     }
 
+    /// Borrows the selected route mutably without changing its issued ID.
+    pub fn lookup_mut(&mut self, id: &[u8]) -> Option<&mut T> {
+        let key = <&[u8; WIDTH]>::try_from(id).ok()?;
+        self.routes.get_mut(key)
+    }
+
     /// Borrows both the issued identifier and its handle without copying either.
     /// The stable table key can validate the remaining coalesced packets.
     pub fn lookup_entry(&self, id: &[u8]) -> Option<(&[u8; WIDTH], &T)> {

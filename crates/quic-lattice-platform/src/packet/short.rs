@@ -6,7 +6,8 @@ mod ack;
 mod dispatch;
 mod owned;
 pub use owned::{
-    RoutedShortAdmission, RoutedShortError, ShortReceiveContext, receive_routed_v1_short_owned,
+    RoutedShortAdmission, RoutedShortAdmissionMut, RoutedShortError, ShortReceiveContext,
+    receive_routed_v1_short_owned, receive_routed_v1_short_owned_mut,
 };
 mod stream;
 pub use dispatch::{OwnedPeerClose, ShortDispatch};

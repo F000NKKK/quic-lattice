@@ -322,7 +322,7 @@ impl LongPacketProtection for RustlsPacketOpener<'_> {
     type Error = tls_lattice::rustls::quic::Error;
 
     fn sample_len(&self) -> usize {
-        self.0.header.sample_len()
+        self.0.sample_len()
     }
 
     fn unprotect_header(
@@ -331,7 +331,7 @@ impl LongPacketProtection for RustlsPacketOpener<'_> {
         first: &mut u8,
         candidates: &mut [u8; 4],
     ) -> Result<(), Self::Error> {
-        self.0.header.decrypt_in_place(sample, first, candidates)
+        self.0.unprotect_header(sample, first, candidates)
     }
 
     fn open_payload<'b>(
@@ -340,8 +340,34 @@ impl LongPacketProtection for RustlsPacketOpener<'_> {
         header: &[u8],
         protected_payload: &'b mut [u8],
     ) -> Result<&'b [u8], Self::Error> {
-        self.0
-            .packet
+        self.0.open_payload(number, header, protected_payload)
+    }
+}
+
+#[cfg(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc"))]
+impl LongPacketProtection for tls_lattice::rustls::quic::DirectionalKeys {
+    type Error = tls_lattice::rustls::quic::Error;
+
+    fn sample_len(&self) -> usize {
+        self.header.sample_len()
+    }
+
+    fn unprotect_header(
+        &self,
+        sample: &[u8],
+        first: &mut u8,
+        candidates: &mut [u8; 4],
+    ) -> Result<(), Self::Error> {
+        self.header.decrypt_in_place(sample, first, candidates)
+    }
+
+    fn open_payload<'b>(
+        &self,
+        number: PacketNumber,
+        header: &[u8],
+        protected_payload: &'b mut [u8],
+    ) -> Result<&'b [u8], Self::Error> {
+        self.packet
             .decrypt_in_place(number.get(), header, protected_payload)
     }
 }
