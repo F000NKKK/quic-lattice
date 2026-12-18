@@ -43,9 +43,9 @@ dependencies = [
 
 [[package]]
 name = "async-lattice"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00e179acbc4116d0329a198b6c5f720053cb9f9f05a2d4d59a15b43433632685"
+checksum = "7ae8c6f1d393fcaf2e2a97717fd3e7dac8964258efaed24e6c8249dee49ba827"
 dependencies = [
  "async-lattice-backend-darwin",
  "async-lattice-backend-linux",
@@ -56,57 +56,59 @@ dependencies = [
 
 [[package]]
 name = "async-lattice-backend-darwin"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f00f79a6d4de15206ce69d5b2d9830b0334a01489ea68940e553d98fa97af80"
+checksum = "5469bcc679225cba389613299497e6fd6978ca6658469b03176f477c84136645"
 dependencies = [
  "async-lattice-backend-native",
 ]
 
 [[package]]
 name = "async-lattice-backend-linux"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bf28b33fe21d90d8d55f6cc66817100cd862a7c24b84b1df20f75005d313c90"
+checksum = "5c09143a031cfbedd4bac0df3472263a6474a67d19f9336495b997fcf8847039"
 dependencies = [
  "async-lattice-backend-native",
 ]
 
 [[package]]
 name = "async-lattice-backend-native"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe3adfd873191fd63b39c760e93d6cab3acd42baf5bcc37c2233b0fd52962443"
+checksum = "8b8780065eac2600269c84fba427f5a3d9f30603523aa6dd27da073e1e566c9b"
 dependencies = [
  "async-lattice-core",
  "async-lattice-platform",
  "libc",
- "mem-materia-backend-native",
 ]
 
 [[package]]
 name = "async-lattice-backend-windows"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb510bfb4f40844e7ad4a9d06d293124c26a93810e5cf2b63d379d2ea6916e1a"
+checksum = "51afe18f158d52bbf52a4e771c02b8b90913030bb95a05063c15f4c1a77a5868"
 dependencies = [
  "async-lattice-backend-native",
 ]
 
 [[package]]
 name = "async-lattice-core"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f66c0559a6a1b6cbf08197e418463d109083217681fa7d3cca439669f2ac0a5"
+checksum = "e5941d763df60638c8b4d1bacf4073fd9fbd92c680d18c693e317c3caf6bab8d"
 dependencies = [
  "mem-materia-core",
 ]
 
 [[package]]
 name = "async-lattice-platform"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f49f9d545b03c2899d98daa65f1c2566b519bc6d8afe5de0cbd016bc7b99856"
+checksum = "d8154b7d3b59d904055677bb234e993f51fdbbe213edfc94e2f1b78c52638c82"
+dependencies = [
+ "cap-potentia",
+]
 
 [[package]]
 name = "autocfg"
@@ -150,6 +152,21 @@ checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "cap-potentia"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3e3e09e666b52a4cd595e7c58c149d2e35db801ce5e78af1538aab62ec5566d"
+dependencies = [
+ "cap-potentia-core",
+]
+
+[[package]]
+name = "cap-potentia-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cfc7ba6bf5d525ceca755cbb8d340625e65e155eaf47ca0f8da9c4ed510bccb"
 
 [[package]]
 name = "cc"
@@ -287,9 +304,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "mem-materia"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce504adb5b3a95d89ee74002392d9d7880cb8f8b127cbc70c1d82730b3db00c0"
+checksum = "b774300455bbc1923ca45fe50703dd090e35402920c6e51664d22aec839eea19"
 dependencies = [
  "mem-materia-backend-native",
  "mem-materia-core",
@@ -298,24 +315,28 @@ dependencies = [
 
 [[package]]
 name = "mem-materia-backend-native"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4e5fc8b674521d68f9b81df40c555129b24b99c2546b25556e2e874dbcc7be6"
+checksum = "243fc599e8efc9817f0e7121d3ddb6566389f6bc098679fb2df757659f9e7732"
 dependencies = [
+ "mem-materia-core",
  "mem-materia-platform",
 ]
 
 [[package]]
 name = "mem-materia-core"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bbf9718372c358c420e46f6d99755f4cb45e8117212e14a9300536d6decb051"
+checksum = "9f53cf04abd35ba45be08f65f9a2e6895a53e4c7aa5ee5e909f344aa514e1922"
 
 [[package]]
 name = "mem-materia-platform"
-version = "0.2.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f6b3de517566ef09d5d212ea4e33f236d0108e56d098a56f0572a69d0f5d99"
+checksum = "89062a8cc67773babf700ef33e9f3dc911236d567c32f84d0efb4b57796dfa15"
+dependencies = [
+ "cap-potentia",
+]
 
 [[package]]
 name = "memchr"
@@ -672,7 +693,7 @@ dependencies = [
 [[package]]
 name = "tls-lattice"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/tls-lattice?rev=6889518ad795277369b09ac62837d1efef535a79#6889518ad795277369b09ac62837d1efef535a79"
+source = "git+https://github.com/F000NKKK/tls-lattice?rev=2e8b579b2d6a21944c727c9ddfea5153d12d70f5#2e8b579b2d6a21944c727c9ddfea5153d12d70f5"
 dependencies = [
  "tls-lattice-backend-rustls",
  "tls-lattice-model",
@@ -682,7 +703,7 @@ dependencies = [
 [[package]]
 name = "tls-lattice-backend-rustls"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/tls-lattice?rev=6889518ad795277369b09ac62837d1efef535a79#6889518ad795277369b09ac62837d1efef535a79"
+source = "git+https://github.com/F000NKKK/tls-lattice?rev=2e8b579b2d6a21944c727c9ddfea5153d12d70f5#2e8b579b2d6a21944c727c9ddfea5153d12d70f5"
 dependencies = [
  "async-lattice",
  "rustls",
@@ -693,12 +714,12 @@ dependencies = [
 [[package]]
 name = "tls-lattice-model"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/tls-lattice?rev=6889518ad795277369b09ac62837d1efef535a79#6889518ad795277369b09ac62837d1efef535a79"
+source = "git+https://github.com/F000NKKK/tls-lattice?rev=2e8b579b2d6a21944c727c9ddfea5153d12d70f5#2e8b579b2d6a21944c727c9ddfea5153d12d70f5"
 
 [[package]]
 name = "tls-lattice-platform"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/tls-lattice?rev=6889518ad795277369b09ac62837d1efef535a79#6889518ad795277369b09ac62837d1efef535a79"
+source = "git+https://github.com/F000NKKK/tls-lattice?rev=2e8b579b2d6a21944c727c9ddfea5153d12d70f5#2e8b579b2d6a21944c727c9ddfea5153d12d70f5"
 dependencies = [
  "async-lattice",
  "tls-lattice-model",
@@ -707,7 +728,7 @@ dependencies = [
 [[package]]
 name = "transport-lattice"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 dependencies = [
  "transport-lattice-backend-darwin",
  "transport-lattice-backend-linux",
@@ -721,7 +742,7 @@ dependencies = [
 [[package]]
 name = "transport-lattice-backend-darwin"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 dependencies = [
  "transport-lattice-backend-native",
 ]
@@ -729,7 +750,7 @@ dependencies = [
 [[package]]
 name = "transport-lattice-backend-linux"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 dependencies = [
  "transport-lattice-backend-native",
 ]
@@ -737,7 +758,7 @@ dependencies = [
 [[package]]
 name = "transport-lattice-backend-native"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 dependencies = [
  "async-lattice",
  "libc",
@@ -747,7 +768,7 @@ dependencies = [
 [[package]]
 name = "transport-lattice-backend-windows"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 dependencies = [
  "transport-lattice-backend-native",
 ]
@@ -755,12 +776,12 @@ dependencies = [
 [[package]]
 name = "transport-lattice-model"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 
 [[package]]
 name = "transport-lattice-platform"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 dependencies = [
  "async-lattice",
 ]
@@ -768,12 +789,12 @@ dependencies = [
 [[package]]
 name = "transport-lattice-tcp"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 
 [[package]]
 name = "transport-lattice-udp"
 version = "0.1.0"
-source = "git+https://github.com/F000NKKK/transport-lattice?rev=c10c42a918c3812cd0298cb15cbe053a8631e67b#c10c42a918c3812cd0298cb15cbe053a8631e67b"
+source = "git+https://github.com/F000NKKK/transport-lattice?rev=9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793#9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793"
 
 [[package]]
 name = "unicode-ident"
