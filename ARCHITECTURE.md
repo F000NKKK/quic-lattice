@@ -402,3 +402,14 @@ existing-state borrow and the fresh admission path without parsing the
 first packet twice. Existing and expired aliases still precede capacity
 checks and new-admission policy. A match does not authenticate the packet;
 on a miss the verified-first-packet result holds one pending permit.
+
+## Canonical foundation identities
+
+The platform uses Async 0.5.0 and returns the canonical Materia `Buffer`
+without copying. Native tests use published Materia 0.5.0. Transport and
+TLS pins agree with this runtime. CI checks the resolved graph of both the
+workspace and the separately locked HTTP/3 integration for one published
+identity per Async, Materia and Cap Potentia package. Capability sets and
+requirements belong to Cap Potentia 0.1.0; QUIC's protocol model and wire
+codec stay independent. The HTTP/3 fixture retains the wire-only HTTP pin
+and patches its QUIC model to the local workspace.

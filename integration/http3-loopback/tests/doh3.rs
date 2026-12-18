@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_lattice::{io::OwnedBuffer, native::Runtime};
+use async_lattice::{io::Buffer, native::Runtime};
 use http_lattice_http3_wire::{
     ControlOpening, ControlSettings, DATA_FRAME, FrameHeader, FrameRef, HEADERS_FRAME,
     UnidirectionalType,
@@ -153,7 +153,7 @@ impl<'a, S: UdpSocket> Path<'a, S> {
         let meta = self.rx.recv_from(lease.as_mut()).await.unwrap();
         assert_eq!(meta.peer, self.tx.local_addr().unwrap());
         assert!(!meta.truncated);
-        let mut input = OwnedBuffer::new(lease);
+        let mut input = Buffer::new(lease);
         input.retain(0..meta.len).unwrap();
         let OwnedShortAdmission::New(packet) = receive_v1_short_owned(
             input,

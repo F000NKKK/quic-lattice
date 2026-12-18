@@ -2,7 +2,7 @@
 
 use core::{fmt, ops::Range};
 
-use async_lattice::io::OwnedBuffer;
+use async_lattice::io::Buffer;
 use quic_lattice_model::{AckAdmission, AckHistory, LocalConnectionIds, PacketNumber};
 use quic_lattice_wire::{HeaderError, ShortHeaderRef};
 
@@ -16,7 +16,7 @@ use super::{
 pub struct OwnedShortPacket<B> {
     number: PacketNumber,
     spin: bool,
-    plaintext: OwnedBuffer<B>,
+    plaintext: Buffer<B>,
 }
 
 impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
@@ -36,7 +36,7 @@ impl<B: AsRef<[u8]>> OwnedShortPacket<B> {
     }
 
     /// Moves the plaintext view, retaining its original storage owner.
-    pub fn into_payload(self) -> OwnedBuffer<B> {
+    pub fn into_payload(self) -> Buffer<B> {
         self.plaintext
     }
 }
@@ -87,7 +87,7 @@ pub fn receive_v1_short_owned<
     B: AsRef<[u8]> + AsMut<[u8]>,
     const N: usize,
 >(
-    mut datagram: OwnedBuffer<B>,
+    mut datagram: Buffer<B>,
     destination: &[u8],
     history: &mut AckHistory<N>,
     expected_phase: bool,
@@ -156,7 +156,7 @@ pub fn receive_routed_v1_short_owned<
     const N: usize,
 >(
     routes: &'r LocalConnectionIds<T, WIDTH>,
-    datagram: OwnedBuffer<B>,
+    datagram: Buffer<B>,
     truncated: bool,
     select: impl FnOnce(&'r T) -> Option<ShortReceiveContext<'s, P, N>>,
 ) -> Result<Option<RoutedShortAdmission<'r, T, B>>, RoutedShortError<P::Error>> {
@@ -194,7 +194,7 @@ pub fn receive_routed_v1_short_owned_mut<
     const N: usize,
 >(
     routes: &'r mut LocalConnectionIds<T, WIDTH>,
-    datagram: OwnedBuffer<B>,
+    datagram: Buffer<B>,
     truncated: bool,
     select: impl for<'s> FnOnce(&'s mut T) -> Option<ShortReceiveContext<'s, P, N>>,
 ) -> Result<Option<RoutedShortAdmissionMut<'r, T, B>>, RoutedShortError<P::Error>> {
@@ -227,7 +227,7 @@ fn admit_selected_short<
     const WIDTH: usize,
     const N: usize,
 >(
-    mut datagram: OwnedBuffer<B>,
+    mut datagram: Buffer<B>,
     context: ShortReceiveContext<'_, P, N>,
 ) -> Result<OwnedShortAdmission<B>, OwnedShortError<P::Error>> {
     let input = datagram.as_mut();
@@ -272,7 +272,7 @@ impl OwnedPlaintext {
 
     fn admit<B: AsRef<[u8]>, E, const N: usize>(
         self,
-        mut datagram: OwnedBuffer<B>,
+        mut datagram: Buffer<B>,
         history: &mut AckHistory<N>,
     ) -> Result<OwnedShortAdmission<B>, OwnedShortError<E>> {
         datagram
@@ -302,7 +302,7 @@ mod tests {
         OwnedShortPacket {
             number: PacketNumber::new(0).unwrap(),
             spin: false,
-            plaintext: OwnedBuffer::new(bytes),
+            plaintext: Buffer::new(bytes),
         }
     }
 
@@ -386,7 +386,7 @@ mod tests {
         let good = OwnedShortPacket {
             number: PacketNumber::new(0).unwrap(),
             spin: false,
-            plaintext: OwnedBuffer::new(&mut storage[..]),
+            plaintext: Buffer::new(&mut storage[..]),
         };
         let base = good.payload().as_ptr();
         let mut proofs = Vec::new();
@@ -469,7 +469,7 @@ mod receive_tests {
         OwnedShortPacket {
             number: PacketNumber::new(0).unwrap(),
             spin: false,
-            plaintext: OwnedBuffer::new(bytes),
+            plaintext: Buffer::new(bytes),
         }
     }
 

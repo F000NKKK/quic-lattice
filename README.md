@@ -20,6 +20,8 @@
 QUIC Lattice supplies reusable QUIC v1 building blocks. It does **not**
 select an executor, open sockets, or ship a production QUIC connection
 driver. Models can be used without a network or cryptography provider.
+Platform and native fixtures use published Async/Materia 0.5.0 and the
+canonical Cap Potentia 0.1.0 capability engine through these foundations.
 
 ## Features
 

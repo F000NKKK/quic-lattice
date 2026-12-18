@@ -1939,7 +1939,7 @@ pub(super) async fn pending_initial_roundtrip(
                     .is_some()
             );
 
-            use async_lattice::io::OwnedBuffer;
+            use async_lattice::io::Buffer;
             use quic_lattice_platform::packet::{
                 OwnedShortAdmission, ShortHeader, seal_v1_short_in_place,
             };
@@ -2002,7 +2002,7 @@ pub(super) async fn pending_initial_roundtrip(
                 let mut lease = storage_pool.try_acquire().unwrap();
                 assert_eq!(lease.as_ref().as_ptr(), storage_address);
                 let meta = rx.recv_from(lease.as_mut()).await.unwrap();
-                let mut datagram = OwnedBuffer::new(lease);
+                let mut datagram = Buffer::new(lease);
                 datagram.retain(0..meta.len).unwrap();
                 let admitted = receive_routed_v1_short_owned_mut(
                     &mut established,
@@ -2103,7 +2103,7 @@ pub(super) async fn pending_initial_roundtrip(
                                 .unwrap();
                             let mut incoming = [0; 128];
                             let meta = rx.recv_from(&mut incoming).await.unwrap();
-                            let mut rejected = OwnedBuffer::new(incoming);
+                            let mut rejected = Buffer::new(incoming);
                             rejected.retain(0..meta.len).unwrap();
                             assert!(
                                 receive_routed_v1_short_owned_mut(
@@ -2243,7 +2243,7 @@ pub(super) async fn pending_initial_roundtrip(
                 tx.send_to(&wire[..length], path.local).await.unwrap();
                 let mut lease = storage_pool.try_acquire().unwrap();
                 let meta = rx.recv_from(lease.as_mut()).await.unwrap();
-                let mut datagram = OwnedBuffer::new(lease);
+                let mut datagram = Buffer::new(lease);
                 datagram.retain(0..meta.len).unwrap();
                 let admitted = receive_routed_v1_short_owned_mut(
                     &mut established,

@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_lattice::io::OwnedBuffer;
+use async_lattice::io::Buffer;
 use mem_materia::native::{PoolError, SlabPool};
 
 use quic_lattice_model::{
@@ -121,7 +121,7 @@ pub(super) async fn exchange(
         Err(ReceiveShortPacketError::Open(_))
     ));
     assert!(history.ranges().is_empty());
-    let mut owned = OwnedBuffer::new(lease);
+    let mut owned = Buffer::new(lease);
     owned.retain(headroom..headroom + received.len).unwrap();
     let OwnedShortAdmission::New(plain) =
         receive_v1_short_owned(owned, server.source, &mut history, false, &open).unwrap()
@@ -162,7 +162,7 @@ pub(super) async fn exchange(
         .unwrap();
     let duplicate = rx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
     assert!(!duplicate.truncated);
-    let mut owned = OwnedBuffer::new(lease);
+    let mut owned = Buffer::new(lease);
     owned.retain(headroom..headroom + duplicate.len).unwrap();
     assert!(matches!(
         receive_v1_short_owned(owned, server.source, &mut history, false, &open).unwrap(),
@@ -175,7 +175,7 @@ pub(super) async fn exchange(
         .unwrap();
     let wrong = rx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
     assert!(!wrong.truncated);
-    let mut owned = OwnedBuffer::new(lease);
+    let mut owned = Buffer::new(lease);
     owned.retain(headroom..headroom + wrong.len).unwrap();
     assert!(matches!(
         receive_v1_short_owned(owned, b"not-here", &mut history, false, &open),
@@ -419,7 +419,7 @@ pub(super) async fn exchange(
     let incoming = tx.recv_from(&mut lease.as_mut()[headroom..]).await.unwrap();
     assert_eq!(incoming.peer, rx.local_addr().unwrap());
     assert!(!incoming.truncated);
-    let mut owned = OwnedBuffer::new(lease);
+    let mut owned = Buffer::new(lease);
     owned.retain(headroom..headroom + incoming.len).unwrap();
     let OwnedShortAdmission::New(plain) = receive_v1_short_owned(
         owned,
@@ -472,7 +472,7 @@ pub(super) async fn exchange(
     let mut lease = pool.try_acquire().unwrap();
     let late = tx.recv_from(lease.as_mut()).await.unwrap();
     assert!(!late.truncated);
-    let mut owned = OwnedBuffer::new(lease);
+    let mut owned = Buffer::new(lease);
     owned.retain(0..late.len).unwrap();
     let OwnedShortAdmission::New(plain) = receive_v1_short_owned(
         owned,

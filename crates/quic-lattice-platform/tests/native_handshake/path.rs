@@ -239,7 +239,7 @@ pub(super) async fn exchange(
     rx.send_to(&output, tx.local_addr().unwrap()).await.unwrap();
     reserved.commit();
     assert_eq!(allowance.remaining(), Some(2400));
-    use async_lattice::io::OwnedBuffer;
+    use async_lattice::io::Buffer;
     use quic_lattice_model::ConnectionTermination;
     use quic_lattice_platform::packet::{
         OwnedShortAdmission, ShortDispatch, receive_v1_short_owned,
@@ -253,7 +253,7 @@ pub(super) async fn exchange(
     let payload_ptr = input.as_ptr().wrapping_add(header.payload_offset());
     let open = RustlsPacketOpener(&client.application.as_ref().unwrap().remote);
     let OwnedShortAdmission::New(packet) = receive_v1_short_owned(
-        OwnedBuffer::new(&mut input[..read.len]),
+        Buffer::new(&mut input[..read.len]),
         client_cid,
         &mut client_history,
         false,
@@ -404,7 +404,7 @@ async fn exchange_stream(
     tx.send_to(&output[..len], rx.local_addr().unwrap())
         .await
         .unwrap();
-    use async_lattice::io::OwnedBuffer;
+    use async_lattice::io::Buffer;
     use quic_lattice_platform::packet::OwnedShortAdmission;
 
     let mut lease = pool.try_acquire().unwrap();
@@ -414,7 +414,7 @@ async fn exchange_stream(
         (read.peer, read.truncated, read.len),
         (tx.local_addr().unwrap(), false, len)
     );
-    let mut datagram = OwnedBuffer::new(lease);
+    let mut datagram = Buffer::new(lease);
     datagram.retain(0..read.len).unwrap();
     let open = RustlsPacketOpener(&receiver.application.as_ref().unwrap().remote);
     let Some(RoutedShortAdmission {

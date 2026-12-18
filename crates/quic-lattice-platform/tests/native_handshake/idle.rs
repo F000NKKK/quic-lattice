@@ -1,6 +1,6 @@
 use std::{alloc::Layout, time::Duration};
 
-use async_lattice::io::OwnedBuffer;
+use async_lattice::io::Buffer;
 use mem_materia::native::{PoolError, SlabPool};
 use quic_lattice_model::{
     AckHistory, ConnectionIdle, ConnectionTermination, PacketNumber, PacketNumberWidth, StreamId,
@@ -71,7 +71,7 @@ pub(super) async fn discard_after_expiry(
         assert_eq!(read.peer, client_address);
         assert_eq!(read.len, len);
         assert!(!read.truncated);
-        let mut owned = OwnedBuffer::new(lease);
+        let mut owned = Buffer::new(lease);
         owned.retain(0..read.len).unwrap();
         let OwnedShortAdmission::New(packet) =
             receive_v1_short_owned(owned, server.source, &mut history, false, &open).unwrap()

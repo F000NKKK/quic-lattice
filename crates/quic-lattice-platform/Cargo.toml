@@ -25,4 +25,4 @@ tls-lattice = { workspace = true, optional = true }
 async-lattice = { workspace = true, features = ["native"] }
 transport-lattice = { workspace = true, features = ["native"] }
 rcgen.workspace = true
-mem-materia = { version = "=0.2.0", default-features = false, features = ["native"] }
+mem-materia = { version = "=0.5.0", default-features = false, features = ["native"] }

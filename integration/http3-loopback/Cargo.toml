@@ -14,16 +14,16 @@ tls-rustls-ring = ["quic-lattice-platform/tls-rustls-ring"]
 tls-rustls-aws-lc = ["quic-lattice-platform/tls-rustls-aws-lc"]
 
 [dev-dependencies]
-async-lattice = { version = "=0.2.0", default-features = false, features = ["native"] }
+async-lattice = { version = "=0.5.0", default-features = false, features = ["native"] }
 http-lattice-http3-wire = { git = "https://github.com/F000NKKK/http-lattice", rev = "f86012d0dbbf601d6a88207439d8c20bd0344e8d" }
 http-lattice-model = { git = "https://github.com/F000NKKK/http-lattice", rev = "f86012d0dbbf601d6a88207439d8c20bd0344e8d" }
-mem-materia = { version = "=0.2.0", default-features = false, features = ["native"] }
+mem-materia = { version = "=0.5.0", default-features = false, features = ["native"] }
 quic-lattice-model = { path = "../../crates/quic-lattice-model" }
 quic-lattice-platform = { path = "../../crates/quic-lattice-platform" }
 quic-lattice-wire = { path = "../../crates/quic-lattice-wire" }
 rcgen = "0.14.10"
-tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "6889518ad795277369b09ac62837d1efef535a79", default-features = false }
-transport-lattice = { git = "https://github.com/F000NKKK/transport-lattice", rev = "c10c42a918c3812cd0298cb15cbe053a8631e67b", default-features = false, features = ["native"] }
+tls-lattice = { git = "https://github.com/F000NKKK/tls-lattice", rev = "2e8b579b2d6a21944c727c9ddfea5153d12d70f5", default-features = false }
+transport-lattice = { git = "https://github.com/F000NKKK/transport-lattice", rev = "9f815ce5440b2e5ea8bca7b3f0b71bd38eb79793", default-features = false, features = ["native"] }
 
 
 # The pinned HTTP/3 codec and the local handshake must use one VarInt type.
